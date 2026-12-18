@@ -82,11 +82,12 @@ def discover_instances(d: Path) -> list[Path]:
     return chosen
 
 
-def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_gseed: bool) -> dict:
+def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_gseed: bool,
+            mode: str = "optimality") -> dict:
     try:
         proc = subprocess.run(
             [sys.executable, str(WORKER), str(instance_path), method, str(seed),
-             str(time_limit), "1" if use_gseed else "0"],
+             str(time_limit), "1" if use_gseed else "0", mode],
             cwd=PROJECT_ROOT, capture_output=True, text=True,
             timeout=time_limit + 60,
         )
@@ -99,7 +100,7 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
                     face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
                     time_pump_sec=0.0, time_face_probe_sec=0.0,
                     time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
-                    type=None, n_bin=None, n_cont=None, n_cons=None,
+                    type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
                     cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                     timestamp=datetime.datetime.now().isoformat(timespec="seconds"))
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -112,7 +113,7 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
                     face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
                     time_pump_sec=0.0, time_face_probe_sec=0.0,
                     time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
-                    type=None, n_bin=None, n_cont=None, n_cons=None,
+                    type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
                     cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                     timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                     error_note=(note[-1] if note else f"exit {proc.returncode}")[:300])
@@ -169,6 +170,7 @@ def _write_config_sheet(path: Path, args: argparse.Namespace) -> None:
         ("instances", ",".join(args.instances) if args.instances else None),
         ("seeds", ",".join(map(str, args.seeds))),
         ("methods", ",".join(args.methods)),
+        ("mode", args.mode),
         ("time_limit", args.time_limit),
         ("workers", args.workers),
         ("use_gurobi_seed", args.use_gseed),
@@ -191,6 +193,15 @@ def main() -> None:
                      help="explicit instance basenames (overrides --limit's selection, not --dir)")
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     ap.add_argument("--methods", nargs="+", default=METHOD_ORDER, choices=METHOD_ORDER)
+    ap.add_argument("--mode", choices=["feasibility", "optimality"], default="optimality",
+                     help="feasibility_pump's own mode (default: optimality, matching "
+                          "methods.COMMON) -- 'feasibility' stops at the first feasible "
+                          "point instead of proving optimality. Always use a separate --out "
+                          "file per mode: rows are keyed by (instance, method, seed) only, "
+                          "not mode, so mixing both modes into the same file would make "
+                          "_load_existing_keys()/dedup_latest() treat a feasibility-mode row "
+                          "and an optimality-mode row for the same key as duplicates of "
+                          "each other.")
     ap.add_argument("--time-limit", type=float, default=300.0,
                      help="per-run wall-clock budget in seconds, handed to feasibility_pump "
                           "and to the subprocess timeout (+60s)")
@@ -252,7 +263,7 @@ def main() -> None:
     n_done = 0
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {
-            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed): (p, m, s)
+            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed, args.mode): (p, m, s)
             for p, m, s in jobs
         }
         for fut in as_completed(futs):

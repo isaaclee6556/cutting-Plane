@@ -5,7 +5,7 @@ crashed run can be killed/caught without taking down the batch (same
 pattern as run_all_benchmarks.py's per-instance subprocess).
 
 CLI: python _run_matrix_worker.py <instance_path> <method_name> <seed>
-                                   <time_limit> <use_gurobi_seed:0|1>
+                                   <time_limit> <use_gurobi_seed:0|1> <mode>
 """
 from __future__ import annotations
 import datetime
@@ -41,7 +41,7 @@ def _n_general_int(model: gp.Model) -> int:
 
 
 def run_job(instance_path: str, method_name: str, seed: int,
-            time_limit: float, use_gurobi_seed: bool) -> dict:
+            time_limit: float, use_gurobi_seed: bool, mode: str = "optimality") -> dict:
     model = gp.read(instance_path)
     model.setParam("OutputFlag", 0)
     model.setParam("Threads", 1)  # fair, reproducible per-run timing
@@ -62,7 +62,7 @@ def run_job(instance_path: str, method_name: str, seed: int,
 
     meta = dict(
         type=inst_type, n_bin=n_bin, n_cont=n_cont, n_cons=n_cons,
-        cut_mode=cut_mode, probe_k=probe_k,
+        cut_mode=cut_mode, probe_k=probe_k, mode=mode,
         timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
     )
 
@@ -75,7 +75,7 @@ def run_job(instance_path: str, method_name: str, seed: int,
         row = dict(EMPTY_ROW, reason="skipped_genint")
         return dict(meta, **row)
 
-    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=42)
+    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=42, mode=mode)
     if use_gurobi_seed:
         kwargs["gurobi_seed"] = seed
     res = feasibility_pump(model, **kwargs)
@@ -96,10 +96,10 @@ def run_job(instance_path: str, method_name: str, seed: int,
 
 
 def main() -> None:
-    instance_path, method_name, seed_str, time_limit_str, use_gseed_str = sys.argv[1:6]
+    instance_path, method_name, seed_str, time_limit_str, use_gseed_str, mode = sys.argv[1:7]
     out = run_job(
         instance_path, method_name, int(seed_str),
-        float(time_limit_str), use_gseed_str == "1",
+        float(time_limit_str), use_gseed_str == "1", mode,
     )
     print(json.dumps(out))
 
