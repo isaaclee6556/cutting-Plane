@@ -428,11 +428,12 @@ def read_sheet_as_dicts(path: Path, sheet_name: str) -> list[dict]:
     return out
 
 
-def write_dicts_as_sheet(wb, sheet_name: str, rows: list[dict], columns: list[str]) -> None:
+def write_dicts_as_sheet(wb, sheet_name: str, rows: list[dict], columns: list[str],
+                          headers: list[str] | None = None) -> None:
     if sheet_name in wb.sheetnames:
         del wb[sheet_name]
     ws = wb.create_sheet(sheet_name)
-    ws.append(columns)
+    ws.append(headers if headers is not None else columns)
     for r in rows:
         ws.append([r.get(c) for c in columns])
 
@@ -473,6 +474,66 @@ PAIRED_STATS_COLUMNS = [
     "method_a", "method_b", "n_instances_compared", "wins", "ties", "losses",
     "n_paired_for_wilcoxon", "wilcoxon_p",
 ]
+
+# Feasibility-mode sheet (M18): mirrors the pre-M13 results_logger.py
+# HEADERS (Instance/Type/Method/Iterations/Cuts Added/Perturbations/
+# Result/Time/비고) as closely as possible -- optimality-only concepts
+# (proved_optimal/best_obj/bound/gap/PAR1/...) are deliberately left out,
+# since they're meaningless in mode="feasibility" (always None/False).
+# "Seed" is the one column results_logger.py never had: the old pipeline
+# never varied seeds, but the shared engine underneath this one always
+# does, so the key needs a seed column to stay unambiguous the moment
+# more than one seed is requested. Time stays a formatted string (old
+# behavior, human-skimmable); the 5 new float columns the user asked for
+# are appended after it, reusing the exact values feasibility_pump()
+# itself measured (no re-measurement in experiments code).
+FEASIBILITY_SHEET = "Benchmark Results"
+FEASIBILITY_COLUMNS = [
+    "instance", "type", "method", "seed",
+    "iterations", "cuts_added", "perturbations", "reason", "time_fmt", "remark",
+    "time_sec", "time_pump_sec", "time_face_probe_sec",
+    "time_structure_detect_sec", "time_cut_insert_sec",
+]
+FEASIBILITY_HEADER_LABELS = [
+    "Instance", "Type", "Method", "Seed",
+    "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "비고",
+    "time_sec", "time_pump_sec", "time_face_probe_sec",
+    "time_structure_detect_sec", "time_cut_insert_sec",
+]
+
+
+def _format_duration(seconds) -> str:
+    if seconds is None:
+        return ""
+    minutes, secs = divmod(float(seconds), 60)
+    return f"{int(minutes)}m {secs:.2f}s"
+
+
+def _feasibility_remark(row: dict) -> str:
+    """Same wording results_logger.py used, extended to the batch-level
+    outcomes (timeout/error/skipped_genint) it never had to express on its
+    own (those were previously separate marker rows written by
+    run_all_benchmarks.py, not something _remark() itself handled)."""
+    reason = row.get("reason")
+    perturbations = row.get("perturbations") or 0
+    if reason == "feasible":
+        text = "사이클 발생, perturbation으로 회피" if perturbations > 0 else ""
+    elif reason == "cycle":
+        text = "사이클 발생 후 미해결 (perturbation 부족 또는 미사용)"
+    elif reason == "max_iter":
+        text = "최대 반복 횟수 도달, 미해결"
+    elif reason == "lp_infeasible":
+        text = "LP 완화 문제 자체가 infeasible"
+    elif reason == "time_limit":
+        text = "시간 제한 초과로 중단됨"
+    elif reason == "skipped_genint":
+        text = "일반 정수 변수 포함 — cut 모드 미실행"
+    elif reason == "error":
+        text = "실행 중 오류 발생"
+    else:
+        text = ""
+    note = row.get("error_note")
+    return "; ".join(s for s in (text, note) if s)
 
 
 def _read_config_time_limit(wb) -> float | None:
@@ -531,14 +592,59 @@ def rebuild_workbook(out_path: Path) -> None:
     wb.save(out_path)
 
 
+def rebuild_feasibility_workbook(out_path: Path) -> None:
+    """
+    Feasibility-mode counterpart to rebuild_workbook() -- single sheet
+    ("Benchmark Results", the pre-M13 results_logger.py name), no Config/
+    Per Instance/Per Method/Paired Stats sheets (M18: those are either
+    optimality-only concepts or new sheets the old feasibility pipeline
+    never had). Deduplicates to the latest row per (instance, method,
+    seed) first, same reasoning as rebuild_workbook()'s dedup_latest() call
+    -- a --retry-failed rerun must not show the same (instance, method,
+    seed) twice in what is meant to be one flat, human-skimmable sheet.
+    """
+    import openpyxl
+    jsonl_path = jsonl_path_for(out_path)
+    runs = read_jsonl(jsonl_path)
+    if not runs:
+        raise ValueError(f"{jsonl_path} has no rows -- nothing to aggregate")
+
+    runs_dedup = dedup_latest(runs)
+    rows_for_sheet = [
+        dict(
+            r,
+            time_fmt=_format_duration(r.get("time_sec")),
+            remark=_feasibility_remark(r),
+        )
+        for r in sorted(runs_dedup, key=lambda r: (r["instance"], r["method"], r["seed"]))
+    ]
+
+    if out_path.exists():
+        wb = openpyxl.load_workbook(out_path)
+    else:
+        wb = openpyxl.Workbook()
+        wb.remove(wb.active)
+    write_dicts_as_sheet(wb, FEASIBILITY_SHEET, rows_for_sheet,
+                          FEASIBILITY_COLUMNS, FEASIBILITY_HEADER_LABELS)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(out_path)
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"usage: python {sys.argv[0]} <results.xlsx>  (needs a companion .jsonl next to it)")
         raise SystemExit(1)
     path = Path(sys.argv[1])
-    rebuild_workbook(path)
-    print(f"Rebuilt '{RUNS_SHEET}', '{PER_INSTANCE_SHEET}', '{PER_METHOD_SHEET}', "
-          f"'{PAIRED_STATS_SHEET}' in {path}")
+    rows = read_jsonl(jsonl_path_for(path))
+    modes = {r.get("mode") for r in rows}
+    if modes == {"feasibility"}:
+        rebuild_feasibility_workbook(path)
+        print(f"Rebuilt '{FEASIBILITY_SHEET}' in {path}")
+    else:
+        rebuild_workbook(path)
+        print(f"Rebuilt '{RUNS_SHEET}', '{PER_INSTANCE_SHEET}', '{PER_METHOD_SHEET}', "
+              f"'{PAIRED_STATS_SHEET}' in {path}")
 
 
 if __name__ == "__main__":

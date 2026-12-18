@@ -317,3 +317,97 @@ class TestJsonlStorage:
         rows = read_jsonl(path)
         assert len(rows) == 1
         assert rows[0] == {"instance": "i2", "method": "B", "seed": 1}
+
+
+class TestFeasibilityRemarkAndDuration:
+    """Pure helpers behind rebuild_feasibility_workbook() (M18) -- no
+    Excel/openpyxl needed for these two."""
+
+    def test_format_duration_matches_old_results_logger_style(self):
+        from aggregate import _format_duration
+        assert _format_duration(75.4) == "1m 15.40s"
+        assert _format_duration(None) == ""
+
+    @pytest.mark.parametrize("reason,perturbations,expected_substr", [
+        ("feasible", 0, ""),
+        ("feasible", 3, "perturbation"),
+        ("cycle", 0, "사이클"),
+        ("max_iter", 0, "최대 반복"),
+        ("lp_infeasible", 0, "infeasible"),
+        ("time_limit", 0, "시간 제한"),
+        ("skipped_genint", 0, "일반 정수"),
+        ("error", 0, "오류"),
+    ])
+    def test_remark_covers_every_reason(self, reason, perturbations, expected_substr):
+        from aggregate import _feasibility_remark
+        row = {"reason": reason, "perturbations": perturbations}
+        if expected_substr:
+            assert expected_substr in _feasibility_remark(row)
+        else:
+            assert _feasibility_remark(row) == ""
+
+    def test_remark_appends_error_note(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "error", "perturbations": 0, "error_note": "boom"}
+        remark = _feasibility_remark(row)
+        assert "오류" in remark and "boom" in remark
+
+
+class TestRebuildFeasibilityWorkbook:
+    def test_single_sheet_with_old_style_columns_plus_timing(self, tmp_path):
+        openpyxl = pytest.importorskip("openpyxl")
+        from aggregate import rebuild_feasibility_workbook, jsonl_path_for
+
+        out_path = tmp_path / "feas.xlsx"
+        append_jsonl(jsonl_path_for(out_path), dict(
+            instance="i1", method="Plain", seed=0, type="IP",
+            iterations=10, cuts_added=0, perturbations=2, reason="feasible",
+            time_sec=1.5, time_pump_sec=1.2, time_face_probe_sec=0.0,
+            time_structure_detect_sec=0.0, time_cut_insert_sec=0.0,
+            mode="feasibility",
+        ))
+        rebuild_feasibility_workbook(out_path)
+
+        wb = openpyxl.load_workbook(out_path)
+        assert wb.sheetnames == ["Benchmark Results"]
+        rows = list(wb["Benchmark Results"].iter_rows(values_only=True))
+        headers = rows[0]
+        assert headers == (
+            "Instance", "Type", "Method", "Seed",
+            "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "비고",
+            "time_sec", "time_pump_sec", "time_face_probe_sec",
+            "time_structure_detect_sec", "time_cut_insert_sec",
+        )
+        data = dict(zip(headers, rows[1]))
+        assert data["Instance"] == "i1"
+        assert data["Result"] == "feasible"
+        assert data["time_sec"] == 1.5
+        # optimality-only concepts must not leak in
+        assert "proved_optimal" not in headers and "best_obj" not in headers and "gap" not in headers
+
+    def test_retry_dedups_to_latest_row_per_key(self, tmp_path):
+        openpyxl = pytest.importorskip("openpyxl")
+        from aggregate import rebuild_feasibility_workbook, jsonl_path_for
+
+        out_path = tmp_path / "feas.xlsx"
+        jsonl_path = jsonl_path_for(out_path)
+        append_jsonl(jsonl_path, dict(
+            instance="i1", method="Plain", seed=0, type="IP",
+            iterations=0, cuts_added=0, perturbations=0, reason="timeout",
+            time_sec=300.0, time_pump_sec=0.0, time_face_probe_sec=0.0,
+            time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, mode="feasibility",
+        ))
+        append_jsonl(jsonl_path, dict(
+            instance="i1", method="Plain", seed=0, type="IP",
+            iterations=5, cuts_added=0, perturbations=0, reason="feasible",
+            time_sec=2.0, time_pump_sec=1.0, time_face_probe_sec=0.0,
+            time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, mode="feasibility",
+        ))
+        rebuild_feasibility_workbook(out_path)
+
+        wb = openpyxl.load_workbook(out_path)
+        rows = list(wb["Benchmark Results"].iter_rows(values_only=True))
+        assert len(rows) == 2  # header + the one deduped row
+        headers = rows[0]
+        data = dict(zip(headers, rows[1]))
+        assert data["Result"] == "feasible"

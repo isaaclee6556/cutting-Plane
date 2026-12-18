@@ -149,7 +149,7 @@ def _load_existing_keys(jsonl_path: Path, retry_failed: bool = False) -> set[tup
     return {(r["instance"], r["method"], int(r["seed"])) for r in rows}
 
 
-def _write_config_sheet(path: Path, args: argparse.Namespace) -> None:
+def _write_config_sheet(path: Path, args: argparse.Namespace, mode: str) -> None:
     import gurobipy as gp
     import openpyxl
     if path.exists():
@@ -170,7 +170,7 @@ def _write_config_sheet(path: Path, args: argparse.Namespace) -> None:
         ("instances", ",".join(args.instances) if args.instances else None),
         ("seeds", ",".join(map(str, args.seeds))),
         ("methods", ",".join(args.methods)),
-        ("mode", args.mode),
+        ("mode", mode),
         ("time_limit", args.time_limit),
         ("workers", args.workers),
         ("use_gurobi_seed", args.use_gseed),
@@ -183,7 +183,15 @@ def _write_config_sheet(path: Path, args: argparse.Namespace) -> None:
     wb.save(path)
 
 
-def main() -> None:
+def build_parser(include_mode: bool = True, default_tag: str = "matrix",
+                  default_seeds: tuple[int, ...] = (0, 1, 2, 3, 4)) -> argparse.ArgumentParser:
+    """
+    Shared CLI surface for run_matrix.py and the two mode-specific wrapper
+    scripts (run_feasibility.py/run_optimality.py). `include_mode=False`
+    drops --mode entirely (the wrappers lock it instead, so a user can't
+    even attempt to override it into the wrong one by mistake) -- those
+    scripts pass `mode` to run_batch() directly.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, default=DEFAULT_DIR,
                      help=f"instance directory to scan (default: {DEFAULT_DIR.name}/)")
@@ -191,23 +199,26 @@ def main() -> None:
                      help="only use the first N discovered instances")
     ap.add_argument("--instances", nargs="*", default=None,
                      help="explicit instance basenames (overrides --limit's selection, not --dir)")
-    ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
+    ap.add_argument("--seeds", nargs="+", type=int, default=list(default_seeds))
     ap.add_argument("--methods", nargs="+", default=METHOD_ORDER, choices=METHOD_ORDER)
-    ap.add_argument("--mode", choices=["feasibility", "optimality"], default="optimality",
-                     help="feasibility_pump's own mode (default: optimality, matching "
-                          "methods.COMMON) -- 'feasibility' stops at the first feasible "
-                          "point instead of proving optimality. Always use a separate --out "
-                          "file per mode: rows are keyed by (instance, method, seed) only, "
-                          "not mode, so mixing both modes into the same file would make "
-                          "_load_existing_keys()/dedup_latest() treat a feasibility-mode row "
-                          "and an optimality-mode row for the same key as duplicates of "
-                          "each other.")
+    if include_mode:
+        ap.add_argument("--mode", choices=["feasibility", "optimality"], default="optimality",
+                         help="feasibility_pump's own mode (default: optimality, matching "
+                              "methods.COMMON) -- 'feasibility' stops at the first feasible "
+                              "point instead of proving optimality. Always use a separate --out "
+                              "file per mode: rows are keyed by (instance, method, seed) only, "
+                              "not mode, so mixing both modes into the same file would make "
+                              "_load_existing_keys()/dedup_latest() treat a feasibility-mode row "
+                              "and an optimality-mode row for the same key as duplicates of "
+                              "each other.")
     ap.add_argument("--time-limit", type=float, default=300.0,
                      help="per-run wall-clock budget in seconds, handed to feasibility_pump "
                           "and to the subprocess timeout (+60s)")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
+    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
+                     help="parallel subprocess workers -- set to the CPU count PACE allocated "
+                          "this job (default: local cpu_count - 1)")
     ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--tag", type=str, default="matrix")
+    ap.add_argument("--tag", type=str, default=default_tag)
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
     ap.add_argument("--retry-failed", action="store_true",
                      help="also re-attempt (instance, method, seed) combos whose existing "
@@ -215,8 +226,19 @@ def main() -> None:
                           "or 'skipped_genint', still counts as done)")
     ap.add_argument("--gurobi-seed", dest="use_gseed", action="store_true", default=True)
     ap.add_argument("--no-gurobi-seed", dest="use_gseed", action="store_false")
-    args = ap.parse_args()
+    return ap
 
+
+def run_batch(args: argparse.Namespace, mode: str = "optimality",
+              rebuild_fn=rebuild_workbook, default_out_dir: Path | None = None,
+              write_config_sheet: bool = True) -> None:
+    """
+    The actual batch loop, factored out of main() so run_feasibility.py/
+    run_optimality.py can reuse it with a locked `mode`, their own default
+    output directory, and (for feasibility) a different Excel-building
+    function -- without duplicating any of the instance discovery/
+    resume/parallel-subprocess/JSONL-append logic.
+    """
     instances = discover_instances(args.dir)
     if args.instances:
         want = set(args.instances)
@@ -228,11 +250,29 @@ def main() -> None:
         print(f"No instances found under {args.dir} (after filtering).")
         return
 
+    out_dir = default_out_dir or (Path(__file__).parent / "results")
     out_path = args.out or (
-        Path(__file__).parent / "results" /
-        f"{datetime.date.today():%Y%m%d}_{git_short_hash()}_{args.tag}.xlsx"
+        out_dir / f"{datetime.date.today():%Y%m%d}_{git_short_hash()}_{args.tag}.xlsx"
     )
     jsonl_path = jsonl_path_for(out_path)
+
+    # Guard against silently mixing modes into one file (M18): every row
+    # written from here on always carries its own "mode" field (see
+    # _run_matrix_worker.py), so a JSONL that already has rows from the
+    # *other* mode is a clear sign of a wrong --out/--tag, not something to
+    # paper over by proceeding anyway -- _load_existing_keys()/
+    # dedup_latest() have no mode dimension in their (instance, method,
+    # seed) key, so a feasibility row and an optimality row for the same
+    # key would otherwise get treated as duplicates of each other.
+    existing_rows = read_jsonl(jsonl_path)
+    wrong_mode = sorted({r.get("mode") for r in existing_rows if r.get("mode") not in (None, mode)})
+    if wrong_mode:
+        raise SystemExit(
+            f"{jsonl_path} already has rows with mode={wrong_mode} but this run is "
+            f"mode={mode!r} -- use a different --out/--tag instead of mixing modes "
+            "in one file."
+        )
+
     done = _load_existing_keys(jsonl_path, retry_failed=args.retry_failed)
 
     jobs = [
@@ -243,15 +283,17 @@ def main() -> None:
     total_jobs = len(instances) * len(args.methods) * len(args.seeds)
     worst_case_hours = len(jobs) * args.time_limit / max(1, args.workers) / 3600
 
-    print(f"{len(instances)} instances x {len(args.methods)} methods x {len(args.seeds)} seeds "
-          f"= {total_jobs} runs ({len(done)} already in {jsonl_path.name}, {len(jobs)} to do).")
+    print(f"mode={mode}: {len(instances)} instances x {len(args.methods)} methods x "
+          f"{len(args.seeds)} seeds = {total_jobs} runs "
+          f"({len(done)} already in {jsonl_path.name}, {len(jobs)} to do).")
     print(f"Worst case: ~{worst_case_hours:.2f}h with {args.workers} workers "
           f"(time_limit={args.time_limit}s/run).")
     if not jobs:
         print("Nothing to do.")
         if done:
-            _write_config_sheet(out_path, args)
-            rebuild_workbook(out_path)
+            if write_config_sheet:
+                _write_config_sheet(out_path, args, mode)
+            rebuild_fn(out_path)
         return
     if not args.yes:
         resp = input("Proceed? [y/N] ")
@@ -263,7 +305,7 @@ def main() -> None:
     n_done = 0
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {
-            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed, args.mode): (p, m, s)
+            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed, mode): (p, m, s)
             for p, m, s in jobs
         }
         for fut in as_completed(futs):
@@ -275,6 +317,7 @@ def main() -> None:
             row.setdefault("cut_mode", METHODS[m]["cut_mode"])
             row.setdefault("probe_k", METHODS[m]["probe_k"])
             row["seed"] = s
+            row.setdefault("mode", mode)
             row.setdefault("git_commit", git_short_hash())
             append_jsonl(jsonl_path, row)
             n_done += 1
@@ -284,9 +327,15 @@ def main() -> None:
     elapsed = time.perf_counter() - t_start
     print(f"Done: {n_done} runs in {elapsed:.1f}s ({elapsed / max(1, n_done):.2f}s/run avg).")
 
-    _write_config_sheet(out_path, args)
-    rebuild_workbook(out_path)
+    if write_config_sheet:
+        _write_config_sheet(out_path, args, mode)
+    rebuild_fn(out_path)
     print(f"Wrote {out_path} (raw rows: {jsonl_path})")
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    run_batch(args, mode=args.mode, rebuild_fn=rebuild_workbook)
 
 
 if __name__ == "__main__":
