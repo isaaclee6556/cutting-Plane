@@ -96,6 +96,8 @@ class StructureIndex:
 
         # tulip: (center, frozenset K of 3 core dirs) -> extra-leaf direction bitmask
         self.tulips: dict[tuple[Point, frozenset], int] = {}
+        # reverse index for the leaf-refresh pass below: center -> {K, ...}
+        self._tulip_Ks_by_center: dict[Point, set[frozenset]] = {}
 
         # propeller: (canonical_z, a) -> blade direction bitmask B  (|B| >= 3)
         self.propellers: dict[tuple[Point, int], int] = {}
@@ -161,6 +163,19 @@ class StructureIndex:
                     if (corner ^ bit(i) ^ bit(j) ^ bit(k)) in self.H:
                         self._upsert_cube(corner, K)
 
+        # 4b. Refresh extra-leaf masks of already-known tulips whose hub's
+        # own edges changed this insert. Step 4 above only re-derives a
+        # tulip's L when a NEW SQUARE completes at its hub -- unlike stars
+        # (refreshed for every affected center on every insert, step 3), so a
+        # later pendant edge at the hub that completes no square of its own
+        # (the literal definition of an extra "leaf", not a core direction)
+        # would otherwise never be folded into L. D[] only ever grows (points
+        # are never removed), so recomputing from scratch here can only add
+        # bits, never drop a real one found earlier.
+        for z in affected_centers:
+            for K in self._tulip_Ks_by_center.get(z, ()):
+                self.tulips[(z, K)] = self.D[z] & ~sum(bit(i) for i in K)
+
         # 5. Propellers: triggered by new squares' axes ----------------------
         for sq in new_squares:
             for z, a in sq.axes():
@@ -202,6 +217,7 @@ class StructureIndex:
         key = (center, K)
         extra_mask = sum(bit(i) for i in extra_leaves)
         self.tulips[key] = self.tulips.get(key, 0) | extra_mask
+        self._tulip_Ks_by_center.setdefault(center, set()).add(K)
 
     def _upsert_cube(self, corner: Point, dirs: frozenset) -> None:
         """Record a cube defined by corner and 3 free directions."""

@@ -258,3 +258,34 @@ class TestTulip:
         K = frozenset({0, 1, 2})
         # Now all 8 corners of the sub-cube {0,1,2,3,4,5,6,7} are in H
         assert any(dirs == K for dirs in self.idx.cubes.values())
+
+
+class TestTulipLeafRefresh:
+    """
+    A "leaf" (extra pendant edge at the hub, beyond the 3 core directions)
+    added *after* the tulip's core K is already detected must still show up
+    in L. Regression test: only stars used to be refreshed on every insert
+    (`_upsert_star`, called from affected_centers unconditionally); a
+    tulip's extra-leaf mask was only re-derived when a NEW SQUARE completed
+    at its hub (step 4), so a pure pendant edge -- which by definition
+    completes no square of its own -- was silently dropped forever.
+    """
+
+    def setup_method(self):
+        # n=5: same 7-point tulip at hub z=0, K={0,1,2} as TestTulip, with
+        # directions 3 and 4 left free for leaf/pendant points.
+        self.idx = make_index(0, 1, 2, 3, 4, 5, 6, n=5)
+        self.K = frozenset({0, 1, 2})
+
+    def test_no_leaf_before_pendant_is_added(self):
+        assert self.idx.tulips[(0, self.K)] == 0
+
+    def test_pendant_at_hub_added_later_is_picked_up_as_a_leaf(self):
+        self.idx.insert(bit(3))  # 0 ^ bit(3): pure pendant AT THE HUB
+        assert self.idx.tulips[(0, self.K)] == bit(3)
+
+    def test_pendant_at_a_different_point_does_not_leak_into_the_hub_tulip(self):
+        # A pendant off point 1 (=bit(0)) in an unrelated direction (4) must
+        # not be mistaken for a leaf of the z=0 tulip.
+        self.idx.insert(bit(0) | bit(4))
+        assert self.idx.tulips[(0, self.K)] == 0
