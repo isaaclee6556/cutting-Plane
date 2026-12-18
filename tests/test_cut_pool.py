@@ -134,18 +134,39 @@ class TestDominancePruneCubeStarTulip:
     weaker cuts.
     """
 
-    def test_embedded_cube_prunes_its_own_star_and_tulip(self):
+    def test_embedded_cube_prunes_its_own_star(self):
         idx = embedded_cube_index(n=5, free=(0, 1, 2))
         cuts = cuts_from_index(idx)
         # Sanity: the raw (unpruned) pool really does contain the echo
         # this rule is meant to remove.
         assert any(isinstance(c, StarCut) for c in cuts)
-        assert any(isinstance(c, TulipCut) for c in cuts)
+        # No echoed TulipCut to find here any more (2026-12-18): for a
+        # *native* (k=3) cube, K always equals the cube's own free (all 3
+        # core directions are used up by K itself), leaving zero room for a
+        # non-empty L within free -- so the only tulip this specific
+        # scenario could ever produce is the L=empty case, which
+        # cuts_from_index() now refuses to emit at all (see cuts.py: an
+        # empty-L "tulip" is outside the paper's own t>=4 definition and
+        # always exactly equals the sum of the 3 constituent SquareCuts).
+        # The dominance rule below is still real and still needed for a
+        # genuine (L!=empty) tulip anchored at a cube corner -- see
+        # test_cube_prunes_its_own_tulip, which exercises it directly
+        # (only reachable at a face-probe cube with |free| >= 4, same as
+        # TestDominancePruneCubePropeller below).
+        assert not any(isinstance(c, TulipCut) for c in cuts)
 
         result = dominance_prune(cuts)
         cube_cuts = [c for c in result if isinstance(c, CubeCut)]
         assert len(cube_cuts) == 1
         assert not any(isinstance(c, StarCut) for c in result)
+
+    def test_cube_prunes_its_own_tulip(self):
+        # K uses 3 of the cube's 4 free directions, leaving the 4th as a
+        # genuine (non-empty) leaf L -- K|L == free, anchored at the cube's
+        # own corner z=0, so the dominance proof applies.
+        cube = CubeCut(z=0, free=frozenset({0, 1, 2, 3}), n=6)
+        tulip = TulipCut(z=0, K=frozenset({0, 1, 2}), L=frozenset({3}), n=6)
+        result = dominance_prune([cube, tulip])
         assert not any(isinstance(c, TulipCut) for c in result)
 
     def test_star_with_leaf_outside_free_survives(self):

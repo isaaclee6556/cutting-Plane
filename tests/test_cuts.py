@@ -363,8 +363,16 @@ class TestCutsFromIndex:
         assert len([c for c in cuts if isinstance(c, StarCut)]) == 8
 
     def test_tulip_index_cut_counts(self):
+        # {0,1,2,3,4,5,6} alone is a 3-cube missing corner 7, hub=0, K={0,1,2}
+        # -- but hub 0's only edges are the 3 core directions themselves, so
+        # L is empty: not a real tulip under the paper's own definition
+        # (Cornuejols & Lee 2018 Eq. (6) requires t>=4, i.e. >=1 extra leaf),
+        # and cuts_from_index() correctly emits none (2026-12-18 fix: an
+        # empty-L "tulip" is exactly the sum of the 3 constituent SquareCuts,
+        # always redundant). Point 8 gives the hub a genuine 4th leaf
+        # (direction 3), making K={0,1,2}, L={3} a real tulip.
         idx = StructureIndex(n=4)
-        for p in [0, 1, 2, 3, 4, 5, 6]:
+        for p in [0, 1, 2, 3, 4, 5, 6, 8]:
             idx.insert(p)
         cuts = cuts_from_index(idx)
         assert len([c for c in cuts if isinstance(c, TulipCut)]) >= 1

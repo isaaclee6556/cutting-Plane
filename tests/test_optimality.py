@@ -18,6 +18,7 @@ from structural_fp.io import (
     make_covering_milp,
     make_random_covering_milp,
     make_infeasible_lp_milp,
+    make_simple_binary_milp,
 )
 
 
@@ -235,6 +236,40 @@ class TestUnboundedRelaxation:
         assert res.reason == "unbounded_relaxation"
         assert not res.proved_optimal
         assert not res.feasible
+
+
+class TestInitialSolveNumericStatus:
+    def test_ambiguous_initial_status_is_not_proved_infeasible(self, monkeypatch):
+        # Before this fix, `if kind0 != "optimal":` funneled *any*
+        # non-unbounded, non-time_limit, non-optimal status on the very
+        # first LP solve straight into reason="infeasible"
+        # (proved_optimal=True via _finish) -- including an ambiguous
+        # solver status (NUMERIC/INTERRUPTED/SUBOPTIMAL/...) that proves
+        # nothing about the model's feasibility. This is the same class of
+        # bug M13.1 already fixed in the perturbation and
+        # bound-then-projection branches (both only treat a genuine
+        # kind=="infeasible" as a proof, else reason="numerical"); this
+        # branch was missed. Reproduced here by mocking
+        # fp_loop._solve_status_kind to return "other" for the initial
+        # solve only (forcing a genuine Gurobi NUMERIC/INTERRUPTED status
+        # deterministically isn't practical).
+        import structural_fp.fp_loop as fp_loop
+
+        model = make_simple_binary_milp()
+        orig = fp_loop._solve_status_kind
+        calls = {"n": 0}
+
+        def fake(m):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return "other"
+            return orig(m)
+
+        monkeypatch.setattr(fp_loop, "_solve_status_kind", fake)
+        res = feasibility_pump(model, mode="optimality", max_iter=10)
+        assert res.reason == "numerical"
+        assert res.proved_optimal is False
+        assert res.feasible is False
 
 
 class TestFeasibleFoundNotDoubleCounted:

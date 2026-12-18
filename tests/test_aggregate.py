@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
 from aggregate import (  # noqa: E402
     shifted_geometric_mean, compute_per_instance, compute_per_method,
     compute_paired_stats, _effective_gap, read_jsonl, append_jsonl, jsonl_path_for,
+    dedup_latest,
 )
 
 
@@ -249,6 +250,34 @@ class TestComputePairedStats:
         row = next(r for r in out if (r["method_a"], r["method_b"]) == ("Struct+P2", "NoGood+P2"))
         assert row["n_instances_compared"] == 0
         assert row["wilcoxon_p"] is None
+
+
+class TestDedupLatest:
+    """
+    dedup_latest() is what makes a --retry-failed rerun safe: the retry is
+    appended as a new JSONL line rather than overwriting the stale
+    error/timeout row (append-only), so the same (instance, method, seed)
+    key can appear twice -- the aggregation functions must only ever see
+    the last (most recent) one.
+    """
+
+    def test_keeps_last_row_for_duplicate_key(self):
+        stale = _row("i1", "A", 0, reason="error", feasible=False, proved_optimal=False, best_obj=None)
+        retried = _row("i1", "A", 0, reason="optimal", best_obj=7.0)
+        result = dedup_latest([stale, retried])
+        assert len(result) == 1
+        assert result[0] is retried
+
+    def test_no_duplicates_is_a_no_op(self):
+        rows = [_row("i1", "A", 0), _row("i1", "A", 1), _row("i2", "A", 0)]
+        result = dedup_latest(rows)
+        assert len(result) == 3
+        assert result == rows
+
+    def test_different_methods_or_instances_are_not_merged(self):
+        rows = [_row("i1", "A", 0), _row("i1", "B", 0), _row("i2", "A", 0)]
+        result = dedup_latest(rows)
+        assert len(result) == 3
 
 
 class TestJsonlStorage:

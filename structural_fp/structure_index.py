@@ -44,16 +44,34 @@ class Square:
 
     def axes(self) -> list[tuple[Point, int]]:
         """
-        Return the four directed edges (z, a) of this square,
-        where z is a corner and a is a direction to an adjacent corner.
+        Return the square's four distinct undirected edges, each as one
+        (z, a) pair (z a corner, a the direction to its neighbor z^a): the
+        two direction-i edges {b,b^i} and {b^j,b^ij}, and the two
+        direction-j edges {b,b^j} and {b^i,b^ij}. (z^a ^ bit(a) recovers
+        the other endpoint, so one representative per edge suffices --
+        propeller detection at an edge only needs one of its two
+        endpoints, since D[z] & D[neighbor] is symmetric in the two.)
+
+        Before 2026-12-18 this returned (b,i)/(b^i,i) and (b,j)/(b^j,j) --
+        i.e. the SAME edge from both endpoints, twice each, while never
+        touching {b^i,b^ij} or {b^j,b^ij} at all. Those two edges (half of
+        the square) were therefore never checked as a propeller axis,
+        which could delay or altogether miss propellers whose axis sits on
+        one of them (completeness bug, not soundness: a missed propeller
+        is just a weaker cut set, never an invalid one). Confirmed via
+        tests/test_structure_index.py::TestPropellerAxesCompleteness,
+        reproducing the external-review example (n=4, X={14,15,12,13,10,
+        11,6,7}, expected PropellerCut axis=14/15 dir=0 blades={1,2,3}):
+        0/40320 insertion orderings found it before this fix, 40320/40320
+        after.
         """
         i, j = sorted(self.dirs)
         b = self.base
         return [
             (b,           i),
-            (b ^ bit(i),  i),
+            (b ^ bit(j),  i),
             (b,           j),
-            (b ^ bit(j),  j),
+            (b ^ bit(i),  j),
         ]
 
 

@@ -89,6 +89,55 @@ def _require_binary(model: gp.Model, int_vars: list[str]) -> None:
         )
 
 
+def _require_relax_preserving(model: gp.Model) -> None:
+    """
+    Reject model constructs that gurobipy's Model.relax() silently drops or
+    reinterprets, since `relax` (the projection LP) and `_FeasChecker`'s own
+    LP (used by *every* mode, including plain FP) are both built via
+    model.relax() and are the only things that ever check "is z feasible" --
+    every other function in this module trusts their verdict completely.
+
+    Confirmed empirically (not just from docs) that relax() drops general
+    constraints outright: a model with addGenConstrIndicator(x, True, y>=5)
+    / addGenConstrIndicator(x, False, y<=1) has NumGenConstrs go 2 -> 0
+    after relax(), so the checker/projection LP see an *unconstrained* y
+    whenever x doesn't trigger the indicator it's actually supposed to —
+    feasibility_pump(mode="optimality") on that exact model returned
+    proved_optimal=True with "solution" {x:0, y:10}, which is INFEASIBLE in
+    the original model (Gurobi confirms Status=INFEASIBLE when fixed to
+    those values and checked against the real indicator constraints). Not a
+    corner case of this algorithm specifically -- it's a silent mismatch
+    between what relax() returns and what the original model actually
+    requires, so any code built on `model.relax()` for feasibility checking
+    inherits it. Rather than silently produce a confidently-wrong "proved
+    optimal"/"feasible" verdict for this already out-of-scope case (project
+    scope is linear binary MILP -- see project_context.md section 1), fail
+    loudly and early, the same way _require_binary already does for
+    non-0/1 integer variables.
+    """
+    reasons = []
+    if model.NumGenConstrs > 0:
+        reasons.append(f"{model.NumGenConstrs} general constraint(s) "
+                        "(e.g. indicator/PWL/MAX/MIN/ABS/AND/OR)")
+    if model.NumQConstrs > 0:
+        reasons.append(f"{model.NumQConstrs} quadratic constraint(s)")
+    if model.NumSOS > 0:
+        reasons.append(f"{model.NumSOS} SOS constraint(s)")
+    semi = [v.VarName for v in model.getVars()
+            if v.VType in (GRB.SEMICONT, GRB.SEMIINT)]
+    if semi:
+        shown = ", ".join(semi[:5])
+        more = f" (+{len(semi) - 5} more)" if len(semi) > 5 else ""
+        reasons.append(f"{len(semi)} semi-continuous/semi-integer variable(s): {shown}{more}")
+    if reasons:
+        raise ValueError(
+            "feasibility_pump() requires a linear binary MILP (model.relax() "
+            "silently drops or reinterprets the constructs below instead of "
+            "preserving their meaning, so the feasibility checker and "
+            f"projection LP would be checking a different model): {'; '.join(reasons)}."
+        )
+
+
 def _add_row_to_relax(
     relax: gp.Model,
     coeffs: dict[int, float],
@@ -293,6 +342,19 @@ class _FeasChecker:
         self._int_vars = int_vars
 
     def is_feasible(self, z_dict: dict[str, int]) -> bool:
+        # A candidate value outside this variable's own original [LB,UB]
+        # can never be part of a feasible point of the original model --
+        # Gurobi bounds are freely mutable, so blindly fixing
+        # v.LB=v.UB=val would *loosen* (not tighten) a bound that was
+        # already tighter than [0,1] (e.g. a variable hard-fixed to 0),
+        # silently discarding that constraint instead of enforcing it.
+        # Reachable via face-probe's corner bit-flips, which don't
+        # otherwise know a variable's bounds (the main pump's own z_dict
+        # can't trigger this: it comes from rounding `relax`'s own
+        # solution, which already respects these same bounds).
+        for n, val in z_dict.items():
+            if val < self._lb0[n] or val > self._ub0[n]:
+                return False
         lp = self._lp
         for n, val in z_dict.items():
             v = self._vmap[n]
@@ -320,6 +382,12 @@ class _FeasChecker:
           continuous), captured right after the solve so it reflects this
           exact z (not whatever z the checker is next used for).
         """
+        # See is_feasible()'s matching check: a value outside this
+        # variable's own original bounds is never feasible, regardless of
+        # every other constraint.
+        for n, val in z_dict.items():
+            if val < self._lb0[n] or val > self._ub0[n]:
+                return ("infeasible", None, None)
         lp = self._lp
         for n, val in z_dict.items():
             v = self._vmap[n]
@@ -569,6 +637,7 @@ def feasibility_pump(
     """
     if mode not in ("feasibility", "optimality"):
         raise ValueError(f"mode must be 'feasibility' or 'optimality', got {mode!r}")
+    _require_relax_preserving(model)
     if use_structural_cuts and use_no_good_cuts:
         raise ValueError(
             "use_structural_cuts and use_no_good_cuts are mutually exclusive"
@@ -610,6 +679,18 @@ def feasibility_pump(
 
     # Feasibility checker uses original constraints only (no cuts)
     checker = _FeasChecker(model, int_vars, gurobi_seed=gurobi_seed)
+
+    # Face-probe candidate directions (constant for the whole run): a
+    # variable whose own original bounds are a single point (lb0 == ub0,
+    # e.g. hard-fixed to 0) can never actually take the other value, so
+    # _FeasChecker now always reports it infeasible (see is_feasible()/
+    # evaluate() above) -- probing it would only ever waste a feasibility
+    # check and, if it happened to be picked, needlessly consume a probe
+    # slot that could go to a genuinely free direction instead.
+    probe_free_positions = [
+        i for i, name in enumerate(sorted_ivars)
+        if checker._lb0[name] != checker._ub0[name]
+    ]
 
     # Structure index (only used when use_structural_cuts=True)
     idx = StructureIndex(n_ivars) if cut_mode == "structural" else None
@@ -711,10 +792,21 @@ def feasibility_pump(
             # variable with a favorable objective coefficient, before any
             # cuts exist) is a real, distinct outcome, not a proof of
             # infeasibility -- conflating the two would falsely claim
-            # proved_optimal=True.
+            # proved_optimal=True. Same reasoning for any other ambiguous
+            # status (NUMERIC/INTERRUPTED/SUBOPTIMAL/...): this branch used
+            # to funnel every non-unbounded, non-optimal kind0 straight
+            # into "infeasible" (proved_optimal=True via _finish), silently
+            # claiming infeasibility was *proved* from a solver failure
+            # that proved nothing -- the same class of bug M13.1 already
+            # fixed in the perturbation and bound-then-projection branches
+            # below, just missed here on the very first solve. Confirmed
+            # via tests/test_optimality.py::TestInitialSolveNumericStatus
+            # (mocks _solve_status_kind to return "other").
             if kind0 == "unbounded":
                 return _finish("unbounded_relaxation", 0)
-            return _finish("infeasible", 0)
+            if kind0 == "infeasible":
+                return _finish("infeasible", 0)
+            return _finish("numerical", 0)
         return FPResult(False, None, 0, "lp_infeasible", time_pump_sec=t_pump)
 
     visited: set[tuple] = set()
@@ -839,7 +931,7 @@ def feasibility_pump(
         # (cut_mode-dependent: "structural" | "nogood" | "none").
         z_mask = _to_bitmask(z_dict, sorted_ivars)
 
-        if probe_k > 0:
+        if probe_k > 0 and probe_free_positions:
             # Clamp to the number of directions actually fractional at x_hat.
             # Without this, an instance with fewer fractional vars than
             # probe_k gets padded with already-integral directions (tied at
@@ -848,12 +940,19 @@ def feasibility_pump(
             # feasibility checks and floods idx with near-duplicate points
             # (observed: 775 cuts in 25 iterations on a 100-var instance
             # with only 2 fractional vars, vs. the intended handful).
+            # Candidates are restricted to probe_free_positions (variables
+            # not hard-fixed to a single value) -- see where it's computed,
+            # above the main loop, for why; the `probe_free_positions`
+            # truthiness check just above is what makes k_eff (and hence
+            # face_positions) empty, and this whole block a safe no-op,
+            # when *every* integer variable happens to be fixed.
             n_fractional = sum(
-                1 for name in sorted_ivars if abs(x_hat[name] - round(x_hat[name])) > 1e-6
+                1 for i in probe_free_positions
+                if abs(x_hat[sorted_ivars[i]] - round(x_hat[sorted_ivars[i]])) > 1e-6
             )
-            k_eff = min(probe_k, n_ivars, max(n_fractional, 1))
+            k_eff = min(probe_k, len(probe_free_positions), max(n_fractional, 1))
             face_positions = sorted(
-                range(n_ivars), key=lambda i: abs(x_hat[sorted_ivars[i]] - 0.5)
+                probe_free_positions, key=lambda i: abs(x_hat[sorted_ivars[i]] - 0.5)
             )[:k_eff]
             corner_masks = []
 

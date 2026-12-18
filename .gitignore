@@ -46,6 +46,4 @@ experiments/run_all_benchmarks.py
 experiments/update_instance_sizes.py
 
 # Per-folder concatenated code dumps for handing off to another AI (local only)
-structural_fp/structural_fp.txt
-experiments/experiments.txt
-tests/test.txt
+textFiles/

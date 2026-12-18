@@ -289,3 +289,36 @@ class TestTulipLeafRefresh:
         # not be mistaken for a leaf of the z=0 tulip.
         self.idx.insert(bit(0) | bit(4))
         assert self.idx.tulips[(0, self.K)] == 0
+
+
+class TestPropellerAxesCompleteness:
+    """
+    Square.axes() must return all 4 distinct edges of the square (one
+    endpoint each suffices per edge -- see its docstring), since propeller
+    detection (insert() step 5) only ever checks the edges axes() hands it.
+
+    Before 2026-12-18, axes() returned edges {b,b^i} and {b,b^j} each from
+    BOTH endpoints (4 entries, only 2 distinct edges) and never touched
+    {b^i,b^ij} or {b^j,b^ij} at all -- so a propeller axis sitting on
+    either of those two edges could never be found via *this* square's
+    trigger. Completeness bug, not soundness (a missed propeller is just a
+    weaker cut set, never an invalid one): confirmed via
+    tests/brute_force_validate_structure_index.py and this external-review
+    repro example (n=4, X={14,15,12,13,10,11,6,7}; expected propeller:
+    axis endpoints 14/15, axis direction 0, blades {1,2,3}) -- 0/40320
+    insertion orderings found it before the fix, 40320/40320 after.
+    """
+
+    X = [14, 15, 12, 13, 10, 11, 6, 7]
+
+    def test_expected_propeller_found_in_given_order(self):
+        idx = make_index(*self.X, n=4)
+        assert idx.propellers.get((14, 0)) == 0b1110
+
+    @pytest.mark.parametrize("seed", range(20))
+    def test_expected_propeller_found_regardless_of_insertion_order(self, seed):
+        import random
+        order = list(self.X)
+        random.Random(seed).shuffle(order)
+        idx = make_index(*order, n=4)
+        assert idx.propellers.get((14, 0)) == 0b1110

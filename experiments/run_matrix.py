@@ -119,8 +119,32 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def _load_existing_keys(jsonl_path: Path) -> set[tuple]:
+def _load_existing_keys(jsonl_path: Path, retry_failed: bool = False) -> set[tuple]:
+    """
+    (instance, method, seed) keys to treat as already done -- i.e. to skip
+    on this invocation.
+
+    By default every row counts as done, including reason="error"/"timeout"
+    rows, which are infrastructure failures (a crashed subprocess, or one
+    that didn't finish even with the +60s grace buffer -- possibly just bad
+    luck from CPU contention with other parallel --workers, not necessarily
+    a real property of that instance/method/seed), not a real algorithmic
+    outcome -- so without retry_failed, a single transient failure anywhere
+    in a ~9500-run batch would be stuck "done" forever. reason="skipped_genint"
+    is deliberately NOT included here even with retry_failed=True: it's a
+    deterministic decision (based only on the instance's own general-integer
+    variable count and the method's cut_mode), so retrying it would always
+    reproduce the identical skip -- it really is done.
+
+    retry_failed=True drops error/timeout rows from the "done" set, so
+    run_matrix.py will re-attempt them. The old row is never deleted (kept
+    for visibility in the Runs sheet) -- aggregate.dedup_latest() is what
+    keeps a subsequent successful retry from being double-counted alongside
+    the stale failure when building the summary sheets.
+    """
     rows = read_jsonl(jsonl_path)
+    if retry_failed:
+        rows = [r for r in rows if r.get("reason") not in ("error", "timeout")]
     return {(r["instance"], r["method"], int(r["seed"])) for r in rows}
 
 
@@ -174,6 +198,10 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--tag", type=str, default="matrix")
     ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    ap.add_argument("--retry-failed", action="store_true",
+                     help="also re-attempt (instance, method, seed) combos whose existing "
+                          "row has reason='error' or 'timeout' (a real algorithmic outcome, "
+                          "or 'skipped_genint', still counts as done)")
     ap.add_argument("--gurobi-seed", dest="use_gseed", action="store_true", default=True)
     ap.add_argument("--no-gurobi-seed", dest="use_gseed", action="store_false")
     args = ap.parse_args()
@@ -194,7 +222,7 @@ def main() -> None:
         f"{datetime.date.today():%Y%m%d}_{git_short_hash()}_{args.tag}.xlsx"
     )
     jsonl_path = jsonl_path_for(out_path)
-    done = _load_existing_keys(jsonl_path)
+    done = _load_existing_keys(jsonl_path, retry_failed=args.retry_failed)
 
     jobs = [
         (p, m, s)

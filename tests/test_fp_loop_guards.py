@@ -121,3 +121,58 @@ class TestNoGoodRegression:
             max_perturbations=max_perturb, perturb_scale=0.5, random_seed=0,
         )
         assert (res.iterations, res.reason) == (expected_iter, expected_reason)
+
+
+# ---------------------------------------------------------------------------
+# D. relax()-preserving guard (external-review item 5, 2026-12-18)
+# ---------------------------------------------------------------------------
+
+class TestRelaxPreservingGuard:
+    """
+    model.relax() silently drops general constraints (confirmed empirically:
+    NumGenConstrs goes 2 -> 0 after relax()), so `_FeasChecker`/projection LP
+    -- used by every mode, including plain FP -- would be checking a
+    different, more permissive model than the one the caller actually gave.
+    feasibility_pump() must reject this loudly instead of silently returning
+    a wrong "feasible"/"proved_optimal" verdict.
+    """
+
+    def test_rejects_indicator_constraints(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(vtype=GRB.BINARY, name="x")
+        y = m.addVar(lb=0.0, ub=10.0, name="y")
+        m.addGenConstrIndicator(x, True, y >= 5)
+        m.addGenConstrIndicator(x, False, y <= 1)
+        m.setObjective(-y, GRB.MINIMIZE)
+        m.update()
+        with pytest.raises(ValueError, match="general constraint"):
+            feasibility_pump(m, mode="optimality")
+
+    def test_rejects_sos_constraints(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(vtype=GRB.BINARY, name="x")
+        y = m.addVar(lb=0.0, ub=10.0, name="y")
+        m.addSOS(GRB.SOS_TYPE1, [x, y])
+        m.setObjective(x + y, GRB.MINIMIZE)
+        m.update()
+        with pytest.raises(ValueError, match="SOS constraint"):
+            feasibility_pump(m)
+
+    def test_rejects_semi_continuous_variables(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(vtype=GRB.BINARY, name="x")
+        s = m.addVar(vtype=GRB.SEMICONT, lb=2.0, ub=10.0, name="s")
+        m.addConstr(s <= 10 * x)
+        m.setObjective(x + s, GRB.MINIMIZE)
+        m.update()
+        with pytest.raises(ValueError, match="semi-continuous"):
+            feasibility_pump(m)
+
+    def test_plain_linear_binary_milp_is_unaffected(self):
+        # No false positive: an ordinary model with none of the above must
+        # run exactly as before.
+        res = feasibility_pump(make_covering_milp(n=8))
+        assert res.feasible

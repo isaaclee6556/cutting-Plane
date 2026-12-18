@@ -237,8 +237,22 @@ def cuts_from_index(idx) -> list[SymbolicCut]:
     for (min_corner, dirs), _ in idx.cubes.items():
         result.append(CubeCut(z=min_corner, free=dirs, n=n))
 
-    # Tulips
+    # Tulips. L=empty ("no extra leaf") is outside the paper's own definition
+    # (Cornuejols & Lee 2018, Eq. (6): a tulip requires t>=4, i.e. at least
+    # one extra leaf beyond the 3 core directions) -- idx.tulips registers a
+    # (center, K) slot as soon as the 3 core directions are detected, before
+    # any leaf may exist yet (see StructureIndex.insert() step 4), so without
+    # this check every such slot would emit a TulipCut even with L=0. Proved
+    # (delta-space algebra, 2026-12-18 external-review item 2) that the L=0
+    # inequality is then *exactly* the sum of the 3 SquareCut inequalities
+    # for the 3 pairwise squares spanning K -- always valid but strictly
+    # redundant given those 3 squares (which cuts_from_index already emits
+    # independently, from idx.squares above), so skipping it loses no cutting
+    # power and keeps cut-count statistics from being inflated by a structure
+    # that was never a real tulip in the first place.
     for (center, K), extra_mask in idx.tulips.items():
+        if not extra_mask:
+            continue
         L = frozenset(bits(extra_mask))
         result.append(TulipCut(z=center, K=K, L=L, n=n))
 

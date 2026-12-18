@@ -348,6 +348,31 @@ def read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def dedup_latest(runs: list[dict]) -> list[dict]:
+    """
+    Collapse to one row per (instance, method, seed), keeping the *last*
+    one in file order.
+
+    Needed once run_matrix.py can retry a previously-failed (error/timeout)
+    row (--retry-failed): the retry is appended as a brand new JSONL line
+    rather than overwriting the old one (append-only, matching the
+    crash-safety rationale in this module's docstring -- editing an
+    existing line in place risks exactly the kind of corruption the JSONL
+    switch was meant to avoid), so the same key can legitimately appear more
+    than once. Without this, compute_per_instance/per_method/paired_stats
+    would double-count that key (once for the stale failure, once for the
+    real outcome) -- "last written" is the right tiebreak since JSONL append
+    order is chronological, so it's always the most recent attempt.
+    Only for the three statistics functions below; the "Runs" sheet is
+    still built from the full, undeduplicated `runs` list so a stale
+    failed attempt stays visible there for debugging.
+    """
+    by_key: dict[tuple, dict] = {}
+    for r in runs:
+        by_key[(r["instance"], r["method"], int(r["seed"]))] = r
+    return list(by_key.values())
+
+
 def append_jsonl(path: Path, row: dict) -> None:
     import os
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -470,9 +495,10 @@ def rebuild_workbook(out_path: Path) -> None:
     ]
     write_dicts_as_sheet(wb, RUNS_SHEET, runs_for_sheet, RUNS_COLUMNS)
 
-    per_instance = compute_per_instance(runs)
-    per_method = compute_per_method(runs, per_instance, time_limit=time_limit)
-    paired = compute_paired_stats(runs, per_instance)
+    runs_dedup = dedup_latest(runs)
+    per_instance = compute_per_instance(runs_dedup)
+    per_method = compute_per_method(runs_dedup, per_instance, time_limit=time_limit)
+    paired = compute_paired_stats(runs_dedup, per_instance)
     write_dicts_as_sheet(wb, PER_INSTANCE_SHEET, per_instance, PER_INSTANCE_COLUMNS)
     write_dicts_as_sheet(wb, PER_METHOD_SHEET, per_method, PER_METHOD_COLUMNS)
     write_dicts_as_sheet(wb, PAIRED_STATS_SHEET, paired, PAIRED_STATS_COLUMNS)
