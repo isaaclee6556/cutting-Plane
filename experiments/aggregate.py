@@ -374,9 +374,33 @@ def dedup_latest(runs: list[dict]) -> list[dict]:
 
 
 def append_jsonl(path: Path, row: dict) -> None:
+    """
+    Appends one JSON row as its own line, guaranteeing it starts on a fresh
+    line even if the file's current last line was left truncated (no
+    trailing newline) by an earlier crash/kill mid-write.
+
+    Without this check (second-review item 7, 2026-12-18), appending in
+    plain "a" mode writes starting at the byte right after that truncated
+    line's last byte -- so the new row's JSON text gets concatenated onto
+    the tail of the old garbage into a single, now also-unparseable line,
+    silently losing this run's own result along with the already-corrupt
+    one (confirmed reproducible: write a truncated partial line with no
+    trailing "\\n", append a well-formed row, and read_jsonl() returns zero
+    rows instead of one). Checking the file's last byte only (not
+    re-reading/re-parsing the whole file) keeps append O(1) regardless of
+    file size, preserving the whole reason run_matrix.py moved off
+    load/save-the-whole-workbook-per-row in the first place (M13.1).
+    """
     import os
     path.parent.mkdir(parents=True, exist_ok=True)
+    needs_leading_newline = False
+    if path.exists() and path.stat().st_size > 0:
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            needs_leading_newline = f.read(1) != b"\n"
     with open(path, "a") as f:
+        if needs_leading_newline:
+            f.write("\n")
         f.write(json.dumps(row) + "\n")
         f.flush()
         os.fsync(f.fileno())

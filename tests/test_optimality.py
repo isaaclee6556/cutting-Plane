@@ -272,6 +272,123 @@ class TestInitialSolveNumericStatus:
         assert res.feasible is False
 
 
+class TestCheckerInconclusiveStatusIsNotInfeasible:
+    """
+    _FeasChecker.evaluate()/is_feasible() used to fold any non-optimal,
+    non-infeasible, non-unbounded solver status (TIME_LIMIT/NUMERIC/
+    INTERRUPTED/...) straight into "infeasible" -- so a single transient
+    solver hiccup while checking a binary point could make the algorithm
+    permanently exclude a point that might actually be feasible, even
+    optimal. Reproduced by mocking fp_loop._solve_status_kind to return an
+    ambiguous status specifically when the checker's LP has z=0 fixed, on
+    `minimize x, x in {0,1}` (true optimum 0) -- second-review item 2,
+    2026-12-18.
+    """
+
+    @staticmethod
+    def _patch_checker_status_for_x0(monkeypatch, injected_kind, max_fails=None):
+        import structural_fp.fp_loop as fp_loop
+        orig = fp_loop._solve_status_kind
+        calls = {"n": 0}
+
+        def fake(m):
+            real = orig(m)
+            v = m.getVarByName("x")
+            if real == "optimal" and v is not None and v.LB == 0.0 and v.UB == 0.0:
+                if max_fails is None or calls["n"] < max_fails:
+                    calls["n"] += 1
+                    return injected_kind
+            return real
+
+        monkeypatch.setattr(fp_loop, "_solve_status_kind", fake)
+        return calls
+
+    @staticmethod
+    def _make_model():
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(vtype=GRB.BINARY, name="x")
+        m.setObjective(x, GRB.MINIMIZE)
+        m.update()
+        return m
+
+    @pytest.mark.parametrize("injected_kind", ["time_limit", "other"])
+    @pytest.mark.parametrize("kwargs", [
+        dict(use_structural_cuts=True), dict(use_no_good_cuts=True), dict(),
+    ])
+    def test_permanently_inconclusive_never_falsely_proves_optimal(
+        self, monkeypatch, injected_kind, kwargs,
+    ):
+        self._patch_checker_status_for_x0(monkeypatch, injected_kind)
+        res = feasibility_pump(self._make_model(), mode="optimality", max_iter=20, **kwargs)
+        # Must never claim a wrong answer -- giving up honestly (max_iter)
+        # is fine, confidently reporting best_obj=1/proved_optimal=True
+        # (the true optimum is 0) is not.
+        assert res.proved_optimal is False
+
+    def test_transient_inconclusive_still_recovers_true_optimum(self, monkeypatch):
+        # Only the first 2 checks of x=0 are ambiguous; the 3rd (and later)
+        # resolve normally -- the algorithm must retry rather than give up
+        # or wrongly exclude x=0 on the strength of the first 2 failures.
+        self._patch_checker_status_for_x0(monkeypatch, "time_limit", max_fails=2)
+        res = feasibility_pump(self._make_model(), mode="optimality", use_structural_cuts=True, max_iter=20)
+        assert res.proved_optimal
+        assert res.best_obj == 0.0
+
+
+class TestCutoffRespectsObjectiveConstant:
+    """
+    _update_cutoff()'s first call (addConstr(expr <= rhs)) has Gurobi
+    automatically fold expr's own constant term into the *stored* RHS, but
+    a later `cutoff_constr.RHS = rhs` assignment does NOT re-apply that
+    folding (confirmed directly against Gurobi: addConstr(x+10 <= 5) stores
+    RHS=-5, but a subsequent `.RHS = 5` makes the constraint behave as if
+    it were just `x <= 5`, silently dropping the +10). So every cutoff
+    update after the *first* incumbent drifted by the objective's own
+    constant whenever that constant was nonzero -- second-review item 1,
+    2026-12-18.
+    """
+
+    @staticmethod
+    def _make_model(sense, const):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = [m.addVar(vtype=GRB.BINARY, name=f"x{i}") for i in range(5)]
+        m.addConstr(4 * x[0] + 4 * x[1] + 1 * x[2] + 4 * x[3] + 5 * x[4] >= 5)
+        m.addConstr(5 * x[0] + 2 * x[1] + 2 * x[2] + 2 * x[3] + 3 * x[4] >= 2)
+        m.addConstr(5 * x[1] + 4 * x[2] + 5 * x[3] + 3 * x[4] >= 3)
+        m.setObjective(6 * x[0] + 3 * x[1] + 5 * x[2] + 7 * x[3] + 6 * x[4] + const, sense)
+        m.update()
+        return m
+
+    def test_negative_constant_minimize_reaches_true_optimum(self):
+        # Exact external-review repro: true optimum is -94 (two incumbent
+        # updates needed, -91 -> -92 -> -94); pre-fix this stopped at -92
+        # and still claimed proved_optimal=True.
+        model = self._make_model(GRB.MINIMIZE, -100.0)
+        res = feasibility_pump(
+            model, mode="optimality", use_structural_cuts=True,
+            use_face_probe=True, face_k=2, max_iter=15,
+        )
+        assert res.proved_optimal
+        assert res.best_obj == -94.0
+
+    @pytest.mark.parametrize("sense,const", [
+        (GRB.MINIMIZE, -100.0), (GRB.MINIMIZE, 50.0), (GRB.MINIMIZE, 0.0),
+        (GRB.MAXIMIZE, -100.0), (GRB.MAXIMIZE, 50.0), (GRB.MAXIMIZE, 0.0),
+    ])
+    def test_proved_optimal_matches_ground_truth(self, sense, const):
+        gt = self._make_model(sense, const)
+        gt.optimize()
+        model = self._make_model(sense, const)
+        res = feasibility_pump(
+            model, mode="optimality", use_structural_cuts=True,
+            use_face_probe=True, face_k=2, max_iter=50,
+        )
+        assert res.proved_optimal
+        assert abs(res.best_obj - gt.ObjVal) < 1e-6
+
+
 class TestFeasibleFoundNotDoubleCounted:
     def test_repeated_same_point_across_perturbations_not_double_counted(self):
         # Known repro (see M13.1 discussion): plain mode (no cuts) on this

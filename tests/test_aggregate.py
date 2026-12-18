@@ -302,3 +302,18 @@ class TestJsonlStorage:
             f.write('{"instance": "i1", "method": "A", "seed": 1,\n')  # truncated/corrupt
         rows = read_jsonl(path)
         assert len(rows) == 1
+
+    def test_append_after_non_newline_terminated_truncated_line_still_recovers(self, tmp_path):
+        # second-review item 7, 2026-12-18: a crash mid-write (run_matrix.py
+        # killed between the json.dumps()+"\n" write() call and its flush())
+        # can leave the file's last line with no trailing newline at all.
+        # Appending in plain "a" mode would then start writing right after
+        # that truncated line's last byte, merging this run's own
+        # (perfectly valid) new row into the same unparseable garbage line
+        # -- silently losing it too, not just the already-corrupt one.
+        path = tmp_path / "out.xlsx.jsonl"
+        path.write_text('{"instance": "i1", "method": "A", "se')  # no trailing newline
+        append_jsonl(path, {"instance": "i2", "method": "B", "seed": 1})
+        rows = read_jsonl(path)
+        assert len(rows) == 1
+        assert rows[0] == {"instance": "i2", "method": "B", "seed": 1}

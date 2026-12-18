@@ -171,8 +171,97 @@ class TestRelaxPreservingGuard:
         with pytest.raises(ValueError, match="semi-continuous"):
             feasibility_pump(m)
 
+    def test_rejects_quadratic_objective(self):
+        # second-review item 5, 2026-12-18: unlike the constructs above,
+        # relax() keeps a quadratic objective verbatim rather than dropping
+        # it -- but every LinExpr-only call site downstream (_update_cutoff,
+        # _FeasChecker.evaluate's getConstant(), ...) still assumes a linear
+        # objective and breaks with an opaque AttributeError deep inside
+        # gurobipy instead of a clear rejection here. Confirmed via
+        # git-stash that pre-fix this raised
+        # `AttributeError: 'QuadExpr' object has no attribute 'getConstant'`
+        # instead of this ValueError.
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(vtype=GRB.BINARY, name="x")
+        m.setObjective(x * x, GRB.MINIMIZE)
+        m.update()
+        with pytest.raises(ValueError, match="quadratic objective"):
+            feasibility_pump(m, mode="optimality")
+
     def test_plain_linear_binary_milp_is_unaffected(self):
         # No false positive: an ordinary model with none of the above must
         # run exactly as before.
         res = feasibility_pump(make_covering_milp(n=8))
         assert res.feasible
+
+
+# ---------------------------------------------------------------------------
+# E. no-good duplicate-row dedup (second-review item 4, 2026-12-18)
+# ---------------------------------------------------------------------------
+
+class TestNoGoodNoDuplicateRows:
+    """
+    The plain (non-face-probe) `elif cut_mode == "nogood":` branch used to
+    add a fresh VertexCut(z) every time z was visited, with no row-level
+    dedup -- unlike face-probe's own no-good branch, which already checked
+    added_row_keys. After a perturbation clears `visited`, the same z can
+    come back around and get a second, literally-identical row added to
+    the LP: pure bloat (z's first cut already excludes it permanently,
+    since rows are never removed) that also inflates cuts_added/
+    cuts_by_type.
+    """
+
+    def test_revisited_z_after_perturbation_is_not_re_cut(self):
+        # Exact repro: confirmed via git-stash that z=(1,0,0,0,0,1,0,0,0,1,
+        # 0,0) got an identical VertexCut row added twice (iter 4 and
+        # iter 6, after the perturbation at iter 5 cleared `visited`)
+        # before this fix.
+        added = []
+        orig = fp_loop._add_row_to_relax
+
+        def spy(relax, coeffs, rhs, sorted_ivars):
+            added.append((tuple(sorted(coeffs.items())), rhs))
+            return orig(relax, coeffs, rhs, sorted_ivars)
+
+        fp_loop._add_row_to_relax = spy
+        try:
+            model = make_random_covering_milp(n=12, m=8, seed=8)
+            feasibility_pump(
+                model, mode="optimality", use_no_good_cuts=True, use_face_probe=True,
+                face_k=2, max_perturbations=5, perturb_scale=1.5,
+                random_seed=0, gurobi_seed=0, max_iter=300,
+            )
+        finally:
+            fp_loop._add_row_to_relax = orig
+        assert len(added) == len(set(added))
+
+
+# ---------------------------------------------------------------------------
+# F. time_sec populated in feasibility mode too (second-review item 6, 2026-12-18)
+# ---------------------------------------------------------------------------
+
+class TestTimeSecPopulatedInFeasibilityMode:
+    """
+    time_sec used to default to 0.0 (the FPResult dataclass default) on 9
+    of the 11 feasibility-mode return paths -- only the two time_limit
+    paths bothered to pass `time_sec=_elapsed()` explicitly. Every path
+    now sets it, in both modes.
+    """
+
+    def test_feasible_reason_has_nonzero_time_sec(self):
+        res = feasibility_pump(make_covering_milp(n=8))
+        assert res.reason == "feasible"
+        assert res.time_sec > 0.0
+
+    def test_max_iter_reason_has_nonzero_time_sec(self):
+        res = feasibility_pump(make_fractional_cycle_milp(), max_iter=1)
+        assert res.reason == "max_iter"
+        assert res.time_sec > 0.0
+
+    def test_cycle_reason_has_nonzero_time_sec(self):
+        res = feasibility_pump(
+            make_fractional_cycle_milp(), max_iter=200, max_perturbations=0,
+        )
+        assert res.reason == "cycle"
+        assert res.time_sec > 0.0
