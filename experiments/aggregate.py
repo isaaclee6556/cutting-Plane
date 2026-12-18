@@ -112,6 +112,11 @@ def compute_per_instance(runs: list[dict]) -> list[dict]:
         feasible = [r for r in valid if r.get("feasible")]
         optimal = [r for r in valid if r.get("proved_optimal")]
         times = [r["time_sec"] for r in valid if r.get("time_sec") is not None]
+        t_pump = [r["time_pump_sec"] for r in valid if r.get("time_pump_sec") is not None]
+        t_probe = [r["time_face_probe_sec"] for r in valid if r.get("time_face_probe_sec") is not None]
+        t_detect = [r["time_structure_detect_sec"] for r in valid if r.get("time_structure_detect_sec") is not None]
+        t_cut = [r["time_cut_insert_sec"] for r in valid if r.get("time_cut_insert_sec") is not None]
+        t_bound = [r["time_bound_sec"] for r in valid if r.get("time_bound_sec") is not None]
         iters = [r["iterations"] for r in valid if r.get("iterations") is not None]
         fft = [r["first_feasible_time"] for r in valid if r.get("first_feasible_time") is not None]
         gaps_eff = [g for g in (_effective_gap(r) for r in valid) if g is not None]
@@ -144,6 +149,9 @@ def compute_per_instance(runs: list[dict]) -> list[dict]:
             optimal_rate=(len(optimal) / n_valid) if n_valid else None,
             time_sec_mean=_mean(times), time_sec_median=_median(times), time_sec_std=_std(times),
             time_sec_min=min(times) if times else None, time_sec_max=max(times) if times else None,
+            time_pump_sec_mean=_mean(t_pump), time_face_probe_sec_mean=_mean(t_probe),
+            time_structure_detect_sec_mean=_mean(t_detect), time_cut_insert_sec_mean=_mean(t_cut),
+            time_bound_sec_mean=_mean(t_bound),
             iterations_mean=_mean(iters), iterations_std=_std(iters),
             iterations_min=min(iters) if iters else None, iterations_max=max(iters) if iters else None,
             first_feasible_time_mean=_mean(fft), first_feasible_time_std=_std(fft),
@@ -196,6 +204,11 @@ def compute_per_method(runs: list[dict], per_instance: list[dict] | None = None,
         feasible_avg = sum(pi["feasible_rate"] or 0 for pi in pi_rows)
         times = [r["time_sec"] for r in vruns if r.get("time_sec") is not None]
         times_proved = [r["time_sec"] for r in vruns if r.get("proved_optimal") and r.get("time_sec") is not None]
+        t_pump = [r["time_pump_sec"] for r in vruns if r.get("time_pump_sec") is not None]
+        t_probe = [r["time_face_probe_sec"] for r in vruns if r.get("time_face_probe_sec") is not None]
+        t_detect = [r["time_structure_detect_sec"] for r in vruns if r.get("time_structure_detect_sec") is not None]
+        t_cut = [r["time_cut_insert_sec"] for r in vruns if r.get("time_cut_insert_sec") is not None]
+        t_bound = [r["time_bound_sec"] for r in vruns if r.get("time_bound_sec") is not None]
         fft = [r["first_feasible_time"] for r in vruns if r.get("first_feasible_time") is not None]
         gaps_eff = [g for g in (_effective_gap(r) for r in vruns) if g is not None]
         gaps_unproved = [g for g in (_effective_gap(r) for r in vruns if not r.get("proved_optimal")) if g is not None]
@@ -222,6 +235,11 @@ def compute_per_method(runs: list[dict], per_instance: list[dict] | None = None,
             time_sec_sgm=shifted_geometric_mean(times),
             time_sec_sgm_proved=shifted_geometric_mean(times_proved),
             time_sec_par1=shifted_geometric_mean(par1_vals) if par1_vals is not None else None,
+            time_pump_sec_sgm=shifted_geometric_mean(t_pump),
+            time_face_probe_sec_sgm=shifted_geometric_mean(t_probe),
+            time_structure_detect_sec_sgm=shifted_geometric_mean(t_detect),
+            time_cut_insert_sec_sgm=shifted_geometric_mean(t_cut),
+            time_bound_sec_sgm=shifted_geometric_mean(t_bound),
             first_feasible_time_sgm=shifted_geometric_mean(fft),
             gap_mean=_mean(gaps_eff),
             gap_mean_unproved=_mean(gaps_unproved),
@@ -377,12 +395,17 @@ RUNS_COLUMNS = [
     "first_feasible_iter", "first_feasible_time", "n_feasible_found", "n_incumbent_updates",
     "iterations", "perturbations", "cuts_added", "cuts_by_type",
     "face_probe_cuts", "probe_vertex_cuts", "fallback_cuts",
-    "time_sec", "git_commit", "timestamp",
+    "time_sec",
+    "time_pump_sec", "time_face_probe_sec", "time_structure_detect_sec",
+    "time_cut_insert_sec", "time_bound_sec",
+    "git_commit", "timestamp",
 ]
 PER_INSTANCE_COLUMNS = [
     "instance", "method", "cut_mode", "probe_k", "n_valid_seeds",
     "feasible_rate", "optimal_rate",
     "time_sec_mean", "time_sec_median", "time_sec_std", "time_sec_min", "time_sec_max",
+    "time_pump_sec_mean", "time_face_probe_sec_mean", "time_structure_detect_sec_mean",
+    "time_cut_insert_sec_mean", "time_bound_sec_mean",
     "iterations_mean", "iterations_std", "iterations_min", "iterations_max",
     "first_feasible_time_mean", "first_feasible_time_std",
     "first_feasible_time_min", "first_feasible_time_max",
@@ -392,6 +415,8 @@ PER_METHOD_COLUMNS = [
     "method", "cut_mode", "probe_k", "n_comparable_instances",
     "feasible_count_majority", "feasible_count_avg", "optimal_count_majority",
     "time_sec_sgm", "time_sec_sgm_proved", "time_sec_par1", "first_feasible_time_sgm",
+    "time_pump_sec_sgm", "time_face_probe_sec_sgm", "time_structure_detect_sec_sgm",
+    "time_cut_insert_sec_sgm", "time_bound_sec_sgm",
     "gap_mean", "gap_mean_unproved", "iterations_mean",
     "seed_varied_fraction",
 ]

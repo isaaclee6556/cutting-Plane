@@ -399,6 +399,39 @@ class FPResult:
                         each incumbent update.
     time_sec          : total wall-clock seconds for this call (optimality
                         mode only; 0.0 in feasibility mode).
+
+    Timing breakdown (M15; wall-clock seconds, every mode/cut_mode -- a
+    bucket is simply 0.0 whenever its code path never runs, e.g.
+    time_bound_sec in mode="feasibility" or time_face_probe_sec when
+    use_face_probe=False). These are a diagnostic aid for finding where a
+    slow/timed-out run actually spent its time; they won't sum to exactly
+    time_sec (model-build overhead, Python-level bookkeeping between solves,
+    etc. aren't attributed to any bucket), but should account for most of it
+    on any run where one phase dominates.
+    time_pump_sec           : the core pump mechanism -- every LP solve whose
+                        purpose is "find the next x_hat" (initial relaxation,
+                        the post-cycle perturbed-objective re-solve, the
+                        plain projection re-solve) plus checking/evaluating
+                        the rounded point z itself. This is the only nonzero
+                        bucket when cut_mode="none" and use_face_probe=False
+                        (plain FP).
+    time_face_probe_sec     : generating the probe face's corners and
+                        checking/evaluating each one (use_face_probe only;
+                        excludes what's *done* with a probed corner
+                        afterward -- see time_structure_detect_sec /
+                        time_cut_insert_sec below).
+    time_structure_detect_sec : StructureIndex.insert() (for z and, under
+                        cut_mode="structural", every probed corner) plus
+                        cuts_from_index() -- cut_mode="structural" only.
+    time_cut_insert_sec     : select_cuts()/dominance pruning, building each
+                        cut's (coeffs, rhs) row, and adding it to the
+                        relaxation (cut_mode="structural" or "nogood";
+                        includes the structural cover-guarantee fallback and
+                        the face-probe cut-insertion sub-step).
+    time_bound_sec          : mode="optimality" only -- the extra LP solve
+                        against the *original* objective to compute/update
+                        the bound each iteration (the following projection
+                        solve for the next x_hat is time_pump_sec instead).
     """
     feasible: bool
     solution: Optional[dict[str, int]]
@@ -423,6 +456,11 @@ class FPResult:
     first_feasible_time: Optional[float] = None
     incumbent_trace: list = field(default_factory=list)
     time_sec: float = 0.0
+    time_pump_sec: float = 0.0
+    time_face_probe_sec: float = 0.0
+    time_structure_detect_sec: float = 0.0
+    time_cut_insert_sec: float = 0.0
+    time_bound_sec: float = 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -636,6 +674,9 @@ def feasibility_pump(
             n_feasible_found=n_feasible_found, n_incumbent_updates=n_incumbent_updates,
             first_feasible_iter=first_feasible_iter, first_feasible_time=first_feasible_time,
             incumbent_trace=list(incumbent_trace), time_sec=_elapsed(),
+            time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+            time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert,
+            time_bound_sec=t_bound,
         )
 
     # Initial LP solve
@@ -647,13 +688,22 @@ def feasibility_pump(
     probe_vertex_cuts = 0
     n_perturbations = 0
 
+    # Timing breakdown accumulators (M15) -- see FPResult docstring.
+    t_pump = 0.0
+    t_face_probe = 0.0
+    t_detect = 0.0
+    t_cut_insert = 0.0
+    t_bound = 0.0
+
+    _t0 = time.perf_counter()
     _apply_time_limit(relax, time_limit, _elapsed())
     relax.optimize()
+    t_pump += time.perf_counter() - _t0
     kind0 = _solve_status_kind(relax)
     if kind0 == "time_limit":
         if mode == "optimality":
             return _finish("time_limit", 0)
-        return FPResult(False, None, 0, "time_limit", time_sec=_elapsed())
+        return FPResult(False, None, 0, "time_limit", time_sec=_elapsed(), time_pump_sec=t_pump)
     if kind0 != "optimal":
         if mode == "optimality":
             # Only a genuine INFEASIBLE status proves infeasibility; an
@@ -665,7 +715,7 @@ def feasibility_pump(
             if kind0 == "unbounded":
                 return _finish("unbounded_relaxation", 0)
             return _finish("infeasible", 0)
-        return FPResult(False, None, 0, "lp_infeasible")
+        return FPResult(False, None, 0, "lp_infeasible", time_pump_sec=t_pump)
 
     visited: set[tuple] = set()
     added_rows: list[CutRow] = []
@@ -684,7 +734,10 @@ def feasibility_pump(
                 return _finish("time_limit", k)
             return FPResult(False, None, k, "time_limit", history,
                             total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                            probe_vertex_cuts=probe_vertex_cuts, time_sec=elapsed)
+                            probe_vertex_cuts=probe_vertex_cuts, time_sec=elapsed,
+                            time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                            time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert,
+                            time_bound_sec=t_bound)
 
         x_hat = {v.VarName: v.X for v in relax.getVars()}
 
@@ -701,14 +754,21 @@ def feasibility_pump(
 
         # Step 3 — feasibility/evaluation check (original constraints only)
         if mode == "feasibility":
-            if checker.is_feasible(z_dict):
+            _t0 = time.perf_counter()
+            z_is_feasible = checker.is_feasible(z_dict)
+            t_pump += time.perf_counter() - _t0
+            if z_is_feasible:
                 if verbose:
                     print(f"[FP] feasible at iter {k}")
                 return FPResult(True, z_dict, k + 1, "feasible", history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts)
+                                probe_vertex_cuts=probe_vertex_cuts,
+                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
         else:
+            _t0 = time.perf_counter()
             status, obj, sol = checker.evaluate(z_dict)
+            t_pump += time.perf_counter() - _t0
             if status == "unbounded":
                 if verbose:
                     print(f"[FP] unbounded at iter {k}")
@@ -732,22 +792,28 @@ def feasibility_pump(
                     return _finish("cycle", k + 1)
                 return FPResult(False, None, k + 1, "cycle", history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts)
+                                probe_vertex_cuts=probe_vertex_cuts,
+                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
             # Perturb: add noise to projection objective and reset visit set
             n_perturbations += 1
             visited.clear()
             if verbose:
                 print(f"[FP] cycle at iter {k}, applying perturbation {n_perturbations}")
+            _t0 = time.perf_counter()
             _set_perturbed_objective(relax, int_vars, z_dict, rng, perturb_scale)
             _apply_time_limit(relax, time_limit, _elapsed())
             relax.optimize()
+            t_pump += time.perf_counter() - _t0
             kind = _solve_status_kind(relax)
             if kind == "time_limit":
                 if mode == "optimality":
                     return _finish("time_limit", k + 1)
                 return FPResult(False, None, k + 1, "time_limit", history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts, time_sec=_elapsed())
+                                probe_vertex_cuts=probe_vertex_cuts, time_sec=_elapsed(),
+                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
             if kind != "optimal":
                 if mode == "optimality":
                     # Only a genuine INFEASIBLE status is a proof (the region
@@ -761,7 +827,9 @@ def feasibility_pump(
                     return _finish("numerical", k + 1)
                 return FPResult(False, None, k + 1, "lp_infeasible", history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts)
+                                probe_vertex_cuts=probe_vertex_cuts,
+                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
             continue  # skip normal projection; go to next iteration
 
         visited.add(z_key)
@@ -789,6 +857,7 @@ def feasibility_pump(
             )[:k_eff]
             corner_masks = []
 
+            _t0 = time.perf_counter()
             if mode == "feasibility":
                 feasible_corner = None
                 for combo in range(1 << k_eff):
@@ -807,6 +876,7 @@ def feasibility_pump(
                     if checker.is_feasible(corner_dict):
                         feasible_corner = corner_dict
                         break
+                t_face_probe += time.perf_counter() - _t0
 
                 if feasible_corner is not None:
                     if verbose:
@@ -814,7 +884,9 @@ def feasibility_pump(
                     return FPResult(True, feasible_corner, k + 1, "feasible", history,
                                     total_cuts, n_perturbations, dict(cuts_by_type),
                                     fallback_cuts, face_probe_cuts,
-                                    probe_vertex_cuts=probe_vertex_cuts)
+                                    probe_vertex_cuts=probe_vertex_cuts,
+                                    time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                    time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
             else:
                 # Optimality mode: never stop early -- evaluate every
                 # corner (skipping z_mask itself, already evaluated in
@@ -837,18 +909,24 @@ def feasibility_pump(
                     }
                     status, obj, sol = checker.evaluate(corner_dict)
                     if status == "unbounded":
+                        t_face_probe += time.perf_counter() - _t0
                         if verbose:
                             print(f"[FP] unbounded (face-probe corner) at iter {k}")
                         return _finish("unbounded", k + 1)
                     if status == "feasible":
                         _record_feasible(k, obj, sol)
+                t_face_probe += time.perf_counter() - _t0
 
             # React to the probed corners according to cut_mode. Corner
             # generation/evaluation above is identical regardless of
             # cut_mode; only what we do with the result differs.
             if cut_mode == "structural":
+                _t0 = time.perf_counter()
                 for cm in corner_masks:
                     idx.insert(cm)
+                t_detect += time.perf_counter() - _t0
+
+                _t0 = time.perf_counter()
                 face_free = frozenset(face_positions)
                 face_base = z_mask
                 for pos in face_positions:
@@ -862,6 +940,7 @@ def feasibility_pump(
                 total_cuts += 1
                 face_probe_cuts += 1
                 cuts_by_type["CubeCut"] = cuts_by_type.get("CubeCut", 0) + 1
+                t_cut_insert += time.perf_counter() - _t0
                 if verbose:
                     print(f"[FP]   face probe: added CubeCut over {sorted(face_positions)} "
                           f"(total {total_cuts})")
@@ -870,6 +949,7 @@ def feasibility_pump(
                 # added below, as always -- skip it here to avoid a
                 # duplicate). Row-deduped per spec, unlike z's own cut
                 # below (which the pre-M12 no-good branch never deduped).
+                _t0 = time.perf_counter()
                 n_probe_added = 0
                 for cm in corner_masks:
                     if cm == z_mask:
@@ -884,6 +964,7 @@ def feasibility_pump(
                     probe_vertex_cuts += 1
                     n_probe_added += 1
                     cuts_by_type["VertexCut"] = cuts_by_type.get("VertexCut", 0) + 1
+                t_cut_insert += time.perf_counter() - _t0
                 if verbose and n_probe_added:
                     print(f"[FP]   face probe (nogood): added {n_probe_added} corner "
                           f"VertexCuts (total {total_cuts})")
@@ -891,9 +972,11 @@ def feasibility_pump(
             # done above); no cuts of any kind.
 
         if cut_mode == "structural":
+            _t0 = time.perf_counter()
             idx.insert(z_mask)
-
             all_cuts = cuts_from_index(idx)
+            t_detect += time.perf_counter() - _t0
+            _t0 = time.perf_counter()
             if face_cuts:
                 # Feed every face-probe cut added so far (not just this
                 # iteration's) into the same dominance pass as the
@@ -958,6 +1041,7 @@ def feasibility_pump(
 
                 if verbose:
                     print(f"[FP]   z not excluded by any row; added VertexCut (total {total_cuts})")
+            t_cut_insert += time.perf_counter() - _t0
 
             if debug_check_cover:
                 uncovered = [p for p in idx.H if not any(_row_excludes(r, p) for r in added_rows)]
@@ -968,19 +1052,23 @@ def feasibility_pump(
                     )
 
         elif cut_mode == "nogood":
+            _t0 = time.perf_counter()
             cut = VertexCut(z=z_mask, n=n_ivars)
             _add_cut_to_relax(relax, cut, sorted_ivars)
             total_cuts += 1
             cuts_by_type["VertexCut"] = cuts_by_type.get("VertexCut", 0) + 1
+            t_cut_insert += time.perf_counter() - _t0
 
             if verbose:
                 print(f"[FP]   added no-good cut (total {total_cuts})")
 
         # Step 6 — bound (optimality mode only) + projection LP
         if mode == "optimality":
+            _t0 = time.perf_counter()
             relax.setObjective(relax_orig_obj_expr, orig_sense)
             _apply_time_limit(relax, time_limit, _elapsed())
             relax.optimize()
+            t_bound += time.perf_counter() - _t0
             kind = _solve_status_kind(relax)
             if kind == "time_limit":
                 return _finish("time_limit", k + 1)
@@ -996,9 +1084,11 @@ def feasibility_pump(
             # else ("unbounded"/"other"): can't conclude from this solve;
             # keep the previous `bound` and fall through to projection.
 
+            _t0 = time.perf_counter()
             _set_projection_objective(relax, int_vars, z_dict)
             _apply_time_limit(relax, time_limit, _elapsed())
             relax.optimize()
+            t_pump += time.perf_counter() - _t0
             kind2 = _solve_status_kind(relax)
             if kind2 == "time_limit":
                 return _finish("time_limit", k + 1)
@@ -1013,12 +1103,16 @@ def feasibility_pump(
                     return _finish("optimal" if U is not None else "infeasible", k + 1)
                 return _finish("numerical", k + 1)
         else:
+            _t0 = time.perf_counter()
             _set_projection_objective(relax, int_vars, z_dict)
             relax.optimize()
+            t_pump += time.perf_counter() - _t0
             if relax.Status != GRB.OPTIMAL:
                 return FPResult(False, None, k + 1, "lp_infeasible", history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts)
+                                probe_vertex_cuts=probe_vertex_cuts,
+                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
 
     if verbose:
         print(f"[FP] max_iter={max_iter} reached without feasible solution")
@@ -1026,4 +1120,6 @@ def feasibility_pump(
         return _finish("max_iter", max_iter)
     return FPResult(False, None, max_iter, "max_iter", history,
                     total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                    probe_vertex_cuts=probe_vertex_cuts)
+                    probe_vertex_cuts=probe_vertex_cuts,
+                    time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                    time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)

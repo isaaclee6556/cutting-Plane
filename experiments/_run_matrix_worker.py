@@ -30,6 +30,8 @@ EMPTY_ROW = dict(
     iterations=0, perturbations=0, cuts_added=0, cuts_by_type={},
     face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0,
     time_sec=0.0,
+    time_pump_sec=0.0, time_face_probe_sec=0.0,
+    time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
 )
 
 
@@ -86,6 +88,9 @@ def run_job(instance_path: str, method_name: str, seed: int,
         cuts_added=res.cuts_added, cuts_by_type=dict(res.cuts_by_type),
         face_probe_cuts=res.face_probe_cuts, probe_vertex_cuts=res.probe_vertex_cuts,
         fallback_cuts=res.fallback_cuts, time_sec=res.time_sec,
+        time_pump_sec=res.time_pump_sec, time_face_probe_sec=res.time_face_probe_sec,
+        time_structure_detect_sec=res.time_structure_detect_sec,
+        time_cut_insert_sec=res.time_cut_insert_sec, time_bound_sec=res.time_bound_sec,
     )
     return dict(meta, **row)
 

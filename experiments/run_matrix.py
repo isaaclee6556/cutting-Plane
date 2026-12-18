@@ -97,6 +97,8 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
                     n_feasible_found=0, n_incumbent_updates=0,
                     iterations=0, perturbations=0, cuts_added=0, cuts_by_type={},
                     face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
+                    time_pump_sec=0.0, time_face_probe_sec=0.0,
+                    time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
                     type=None, n_bin=None, n_cont=None, n_cons=None,
                     cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                     timestamp=datetime.datetime.now().isoformat(timespec="seconds"))
@@ -108,6 +110,8 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
                     n_feasible_found=0, n_incumbent_updates=0,
                     iterations=0, perturbations=0, cuts_added=0, cuts_by_type={},
                     face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
+                    time_pump_sec=0.0, time_face_probe_sec=0.0,
+                    time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
                     type=None, n_bin=None, n_cont=None, n_cons=None,
                     cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                     timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
