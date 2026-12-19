@@ -146,7 +146,7 @@ if len(sys.argv) > 1:
         r = {"method": method, "iterations": res.iterations, "cuts_added": res.cuts_added,
              "perturbations": res.perturbations, "reason": res.reason, "time_sec": secs}
         if with_cuts and res.cuts_by_type:
-            r["note"] = "컷 종류: " + fmt_cuts(res)
+            r["note"] = "cut types: " + fmt_cuts(res)
         return r
 
     log_results(instance_name, instance_type, [

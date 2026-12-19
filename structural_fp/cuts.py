@@ -98,7 +98,7 @@ class StarCut:
     """
     z: Point
     leaves: frozenset   # L: set of direction indices
-    n: int              # 전체 차원 n 추가
+    n: int              # overall dimension n
 
     def to_inequality(self) -> CutRow:
         L = self.leaves

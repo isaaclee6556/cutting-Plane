@@ -10,7 +10,7 @@ machinery unchanged; the only thing specific to this script is the Excel
 shape it builds at the end (aggregate.rebuild_feasibility_workbook): a
 single "Benchmark Results" sheet matching the pre-M13 results_logger.py
 layout (Instance/Type/Method/Seed/Iterations/Cuts Added/Perturbations/
-Result/Time/비고) plus the 5 per-phase timing columns, with no Config/Per
+Result/Time/Remark) plus the 5 per-phase timing columns, with no Config/Per
 Instance/Per Method/Paired Stats sheets -- those are either optimality-only
 concepts or new sheets the old feasibility pipeline never had.
 

@@ -477,7 +477,7 @@ PAIRED_STATS_COLUMNS = [
 
 # Feasibility-mode sheet (M18): mirrors the pre-M13 results_logger.py
 # HEADERS (Instance/Type/Method/Iterations/Cuts Added/Perturbations/
-# Result/Time/비고) as closely as possible -- optimality-only concepts
+# Result/Time/Remark) as closely as possible -- optimality-only concepts
 # (proved_optimal/best_obj/bound/gap/PAR1/...) are deliberately left out,
 # since they're meaningless in mode="feasibility" (always None/False).
 # "Seed" is the one column results_logger.py never had: the old pipeline
@@ -496,7 +496,7 @@ FEASIBILITY_COLUMNS = [
 ]
 FEASIBILITY_HEADER_LABELS = [
     "Instance", "Type", "Method", "Seed",
-    "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "비고",
+    "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
     "time_sec", "time_pump_sec", "time_face_probe_sec",
     "time_structure_detect_sec", "time_cut_insert_sec",
 ]
@@ -510,26 +510,28 @@ def _format_duration(seconds) -> str:
 
 
 def _feasibility_remark(row: dict) -> str:
-    """Same wording results_logger.py used, extended to the batch-level
-    outcomes (timeout/error/skipped_genint) it never had to express on its
-    own (those were previously separate marker rows written by
-    run_all_benchmarks.py, not something _remark() itself handled)."""
+    """Same wording results_logger.py used (translated to English -- every
+    experiment artifact that gets shared, via git or PACE, stays English),
+    extended to the batch-level outcomes (timeout/error/skipped_genint) it
+    never had to express on its own (those were previously separate marker
+    rows written by run_all_benchmarks.py, not something _remark() itself
+    handled)."""
     reason = row.get("reason")
     perturbations = row.get("perturbations") or 0
     if reason == "feasible":
-        text = "사이클 발생, perturbation으로 회피" if perturbations > 0 else ""
+        text = "cycle occurred, avoided via perturbation" if perturbations > 0 else ""
     elif reason == "cycle":
-        text = "사이클 발생 후 미해결 (perturbation 부족 또는 미사용)"
+        text = "cycle occurred and unresolved (insufficient or no perturbation)"
     elif reason == "max_iter":
-        text = "최대 반복 횟수 도달, 미해결"
+        text = "reached max iterations, unresolved"
     elif reason == "lp_infeasible":
-        text = "LP 완화 문제 자체가 infeasible"
+        text = "LP relaxation itself is infeasible"
     elif reason == "time_limit":
-        text = "시간 제한 초과로 중단됨"
+        text = "stopped due to time limit"
     elif reason == "skipped_genint":
-        text = "일반 정수 변수 포함 — cut 모드 미실행"
+        text = "contains general integer variables -- cut mode not run"
     elif reason == "error":
-        text = "실행 중 오류 발생"
+        text = "error occurred during execution"
     else:
         text = ""
     note = row.get("error_note")

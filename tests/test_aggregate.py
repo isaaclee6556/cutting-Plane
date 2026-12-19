@@ -331,12 +331,12 @@ class TestFeasibilityRemarkAndDuration:
     @pytest.mark.parametrize("reason,perturbations,expected_substr", [
         ("feasible", 0, ""),
         ("feasible", 3, "perturbation"),
-        ("cycle", 0, "사이클"),
-        ("max_iter", 0, "최대 반복"),
+        ("cycle", 0, "cycle"),
+        ("max_iter", 0, "max iterations"),
         ("lp_infeasible", 0, "infeasible"),
-        ("time_limit", 0, "시간 제한"),
-        ("skipped_genint", 0, "일반 정수"),
-        ("error", 0, "오류"),
+        ("time_limit", 0, "time limit"),
+        ("skipped_genint", 0, "general integer"),
+        ("error", 0, "error"),
     ])
     def test_remark_covers_every_reason(self, reason, perturbations, expected_substr):
         from aggregate import _feasibility_remark
@@ -350,7 +350,7 @@ class TestFeasibilityRemarkAndDuration:
         from aggregate import _feasibility_remark
         row = {"reason": "error", "perturbations": 0, "error_note": "boom"}
         remark = _feasibility_remark(row)
-        assert "오류" in remark and "boom" in remark
+        assert "error" in remark and "boom" in remark
 
 
 class TestRebuildFeasibilityWorkbook:
@@ -374,7 +374,7 @@ class TestRebuildFeasibilityWorkbook:
         headers = rows[0]
         assert headers == (
             "Instance", "Type", "Method", "Seed",
-            "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "비고",
+            "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
             "time_sec", "time_pump_sec", "time_face_probe_sec",
             "time_structure_detect_sec", "time_cut_insert_sec",
         )
