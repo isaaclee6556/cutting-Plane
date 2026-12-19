@@ -448,6 +448,7 @@ RUNS_COLUMNS = [
     "time_sec",
     "time_pump_sec", "time_face_probe_sec", "time_structure_detect_sec",
     "time_cut_insert_sec", "time_bound_sec",
+    "time_wall_sec", "partial",
     "git_commit", "timestamp",
 ]
 PER_INSTANCE_COLUMNS = [
@@ -493,12 +494,14 @@ FEASIBILITY_COLUMNS = [
     "iterations", "cuts_added", "perturbations", "reason", "time_fmt", "remark",
     "time_sec", "time_pump_sec", "time_face_probe_sec",
     "time_structure_detect_sec", "time_cut_insert_sec",
+    "time_wall_sec", "partial",
 ]
 FEASIBILITY_HEADER_LABELS = [
     "Instance", "Type", "Method", "Seed",
     "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
     "time_sec", "time_pump_sec", "time_face_probe_sec",
     "time_structure_detect_sec", "time_cut_insert_sec",
+    "time_wall_sec", "partial",
 ]
 
 
@@ -530,10 +533,14 @@ def _feasibility_remark(row: dict) -> str:
         text = "stopped due to time limit"
     elif reason == "skipped_genint":
         text = "contains general integer variables -- cut mode not run"
+    elif reason == "timeout":
+        text = "killed by external subprocess watchdog (exceeded time limit + grace period)"
     elif reason == "error":
         text = "error occurred during execution"
     else:
         text = ""
+    if row.get("partial"):
+        text = "; ".join(s for s in (text, "stats recovered from checkpoint, run did not finish normally") if s)
     note = row.get("error_note")
     return "; ".join(s for s in (text, note) if s)
 

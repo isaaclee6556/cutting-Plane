@@ -17,6 +17,10 @@ concepts or new sheets the old feasibility pipeline never had.
 Default --seeds is [0] (single run), matching the old pipeline's behavior
 (it never varied seeds at all) -- pass --seeds explicitly for more.
 
+Default --time-limit is 1800s (30 min) per (instance, method, seed) -- the
+main Feasibility experiment's budget (M19); pass --time-limit explicitly to
+override it (e.g. for a quick smoke test).
+
 Output defaults to experiments/results/feasibility/ (kept separate from
 run_optimality.py's experiments/results/optimality/ -- see run_batch()'s
 mode guard in run_matrix.py for why mixing them in one --out is rejected).
@@ -38,7 +42,8 @@ DEFAULT_OUT_DIR = Path(__file__).parent / "results" / "feasibility"
 
 
 def main() -> None:
-    ap = build_parser(include_mode=False, default_tag="feasibility", default_seeds=(0,))
+    ap = build_parser(include_mode=False, default_tag="feasibility", default_seeds=(0,),
+                       default_time_limit=1800.0)
     args = ap.parse_args()
     run_batch(args, mode="feasibility", rebuild_fn=rebuild_feasibility_workbook,
               default_out_dir=DEFAULT_OUT_DIR, write_config_sheet=False)

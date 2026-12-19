@@ -6,12 +6,24 @@ pattern as run_all_benchmarks.py's per-instance subprocess).
 
 CLI: python _run_matrix_worker.py <instance_path> <method_name> <seed>
                                    <time_limit> <use_gurobi_seed:0|1> <mode>
+                                   [checkpoint_path]
+
+checkpoint_path (M19, optional): if given, periodically (throttled, atomic
+write) persists a progress snapshot there while feasibility_pump() runs, so
+that if this subprocess gets killed by run_matrix.py's external timeout, the
+parent can recover real partial stats instead of an all-zero row -- see
+run_matrix.py's run_one() for the recovery side. Deleted on a normal return;
+any stale file from a previous killed attempt at this exact path is deleted
+at the start, so it's never misread as belonging to the current attempt.
 """
 from __future__ import annotations
 import datetime
 import json
+import os
 import sys
+import time
 from pathlib import Path
+from typing import Optional
 
 import gurobipy as gp
 from gurobipy import GRB
@@ -32,7 +44,10 @@ EMPTY_ROW = dict(
     time_sec=0.0,
     time_pump_sec=0.0, time_face_probe_sec=0.0,
     time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
+    partial=False,
 )
+
+CHECKPOINT_MIN_INTERVAL_SEC = 2.0
 
 
 def _n_general_int(model: gp.Model) -> int:
@@ -40,8 +55,47 @@ def _n_general_int(model: gp.Model) -> int:
                if v.VType == GRB.INTEGER and not (v.LB >= 0 and v.UB <= 1))
 
 
+def _make_checkpoint_writer(checkpoint_path: Optional[str]):
+    """
+    Returns a throttled, atomic-write callback for feasibility_pump()'s
+    checkpoint_fn, or None if no path was given. Throttling (skip unless
+    >= CHECKPOINT_MIN_INTERVAL_SEC since the last actual disk write) and
+    atomicity (write to a .tmp sibling, then os.replace -- never a
+    half-written file at the real path) both live here, not in fp_loop.py,
+    since they're an operational concern of *this* worker, not something
+    the core algorithm needs to know about.
+    """
+    if checkpoint_path is None:
+        return None
+    path = Path(checkpoint_path)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    state = {"last_write": None}  # None means "never written yet" -- always
+    # write on the very first call, regardless of what time.monotonic()'s
+    # arbitrary reference point happens to be (it's not epoch time, so
+    # comparing against a literal 0.0 would wrongly throttle the first call
+    # on platforms where monotonic() starts from a large boot-relative value).
+
+    def _write(snapshot: dict) -> None:
+        now = time.monotonic()
+        if state["last_write"] is not None and now - state["last_write"] < CHECKPOINT_MIN_INTERVAL_SEC:
+            return
+        state["last_write"] = now
+        tmp_path.write_text(json.dumps(snapshot))
+        os.replace(tmp_path, path)
+
+    return _write
+
+
 def run_job(instance_path: str, method_name: str, seed: int,
-            time_limit: float, use_gurobi_seed: bool, mode: str = "optimality") -> dict:
+            time_limit: float, use_gurobi_seed: bool, mode: str = "optimality",
+            checkpoint_path: Optional[str] = None) -> dict:
+    if checkpoint_path is not None:
+        # Clear any stale leftover from a previous killed attempt at this
+        # exact (instance, method, seed) -- never misread as belonging to
+        # *this* attempt if this one dies before writing its own first
+        # checkpoint.
+        Path(checkpoint_path).unlink(missing_ok=True)
+
     model = gp.read(instance_path)
     model.setParam("OutputFlag", 0)
     model.setParam("Threads", 1)  # fair, reproducible per-run timing
@@ -75,7 +129,9 @@ def run_job(instance_path: str, method_name: str, seed: int,
         row = dict(EMPTY_ROW, reason="skipped_genint")
         return dict(meta, **row)
 
-    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=42, mode=mode)
+    checkpoint_fn = _make_checkpoint_writer(checkpoint_path)
+    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=42, mode=mode,
+                        checkpoint_fn=checkpoint_fn)
     if use_gurobi_seed:
         kwargs["gurobi_seed"] = seed
     res = feasibility_pump(model, **kwargs)
@@ -91,15 +147,23 @@ def run_job(instance_path: str, method_name: str, seed: int,
         time_pump_sec=res.time_pump_sec, time_face_probe_sec=res.time_face_probe_sec,
         time_structure_detect_sec=res.time_structure_detect_sec,
         time_cut_insert_sec=res.time_cut_insert_sec, time_bound_sec=res.time_bound_sec,
+        partial=False,
     )
+    if checkpoint_path is not None:
+        # Normal return -- nothing left to recover from, clean up (never
+        # leave a stray checkpoint file lying around after a successful run).
+        Path(checkpoint_path).unlink(missing_ok=True)
     return dict(meta, **row)
 
 
 def main() -> None:
-    instance_path, method_name, seed_str, time_limit_str, use_gseed_str, mode = sys.argv[1:7]
+    args = sys.argv[1:8]
+    instance_path, method_name, seed_str, time_limit_str, use_gseed_str, mode = args[:6]
+    checkpoint_path = args[6] if len(args) > 6 and args[6] else None
     out = run_job(
         instance_path, method_name, int(seed_str),
         float(time_limit_str), use_gseed_str == "1", mode,
+        checkpoint_path,
     )
     print(json.dumps(out))
 

@@ -32,6 +32,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from methods import METHODS, METHOD_ORDER, COMMON  # noqa: E402
@@ -82,42 +83,93 @@ def discover_instances(d: Path) -> list[Path]:
     return chosen
 
 
+# Fields recovered from a checkpoint (M19) -- see _run_matrix_worker.py's
+# _checkpoint snapshot shape and fp_loop.py's _checkpoint() closure. Anything
+# NOT in a checkpoint snapshot (meta fields the worker only computes once it
+# starts, like n_bin/n_cont/n_cons/type) stays None/unknown either way, since
+# a subprocess killed before even finishing model setup never had them.
+_CHECKPOINT_FIELDS = (
+    "iterations", "cuts_added", "perturbations", "cuts_by_type",
+    "face_probe_cuts", "probe_vertex_cuts", "fallback_cuts",
+    "time_sec", "time_pump_sec", "time_face_probe_sec",
+    "time_structure_detect_sec", "time_cut_insert_sec", "time_bound_sec",
+    "best_obj", "bound", "n_feasible_found", "n_incumbent_updates",
+)
+
+
+def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[Path],
+                 error_note: Optional[str] = None) -> dict:
+    """
+    Build the row for a subprocess that never returned a normal result
+    (external timeout or non-zero exit) -- reason stays "timeout"/"error"
+    exactly as before (M19 doesn't change that distinction). If a checkpoint
+    (M19) was left behind, recover real partial stats from it (partial=True);
+    otherwise every stat field is None -- not 0 -- so "genuinely zero" and
+    "lost because nothing was ever checkpointed" are never confused (a run
+    killed before its first checkpoint, e.g. during model loading, truly has
+    no recoverable stats at all).
+    """
+    base = dict(reason=reason, feasible=False, proved_optimal=False,
+                best_obj=None, bound=None, gap=None,
+                first_feasible_iter=None, first_feasible_time=None,
+                n_feasible_found=None, n_incumbent_updates=None,
+                iterations=None, perturbations=None, cuts_added=None, cuts_by_type=None,
+                face_probe_cuts=None, probe_vertex_cuts=None, fallback_cuts=None,
+                time_sec=None,
+                time_pump_sec=None, time_face_probe_sec=None,
+                time_structure_detect_sec=None, time_cut_insert_sec=None, time_bound_sec=None,
+                type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
+                cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
+                timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
+                partial=False)
+    if error_note is not None:
+        base["error_note"] = error_note
+
+    if checkpoint_path is not None and checkpoint_path.exists():
+        try:
+            snap = json.loads(checkpoint_path.read_text())
+            for field in _CHECKPOINT_FIELDS:
+                if field in snap:
+                    base[field] = snap[field]
+            base["partial"] = True
+        except (json.JSONDecodeError, OSError):
+            # Incompletely-written or unreadable -- never trust a partial/
+            # corrupt checkpoint as real data; fall through with the
+            # all-None row already built above.
+            pass
+        finally:
+            checkpoint_path.unlink(missing_ok=True)  # best-effort cleanup
+    return base
+
+
 def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_gseed: bool,
-            mode: str = "optimality") -> dict:
+            mode: str = "optimality", checkpoint_path: Optional[Path] = None,
+            subprocess_grace_sec: float = 60.0) -> dict:
+    cmd = [sys.executable, str(WORKER), str(instance_path), method, str(seed),
+           str(time_limit), "1" if use_gseed else "0", mode]
+    if checkpoint_path is not None:
+        cmd.append(str(checkpoint_path))
+    t0 = time.perf_counter()
     try:
         proc = subprocess.run(
-            [sys.executable, str(WORKER), str(instance_path), method, str(seed),
-             str(time_limit), "1" if use_gseed else "0", mode],
-            cwd=PROJECT_ROOT, capture_output=True, text=True,
-            timeout=time_limit + 60,
+            cmd, cwd=PROJECT_ROOT, capture_output=True, text=True,
+            timeout=time_limit + subprocess_grace_sec,
         )
     except subprocess.TimeoutExpired:
-        return dict(reason="timeout", feasible=False, proved_optimal=False,
-                    best_obj=None, bound=None, gap=None,
-                    first_feasible_iter=None, first_feasible_time=None,
-                    n_feasible_found=0, n_incumbent_updates=0,
-                    iterations=0, perturbations=0, cuts_added=0, cuts_by_type={},
-                    face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
-                    time_pump_sec=0.0, time_face_probe_sec=0.0,
-                    time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
-                    type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
-                    cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
-                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"))
+        row = _killed_row("timeout", mode, method, checkpoint_path)
+        row["time_wall_sec"] = time.perf_counter() - t0
+        return row
+    time_wall_sec = time.perf_counter() - t0
     if proc.returncode != 0 or not proc.stdout.strip():
         note = (proc.stderr or "").strip().splitlines()
-        return dict(reason="error", feasible=False, proved_optimal=False,
-                    best_obj=None, bound=None, gap=None,
-                    first_feasible_iter=None, first_feasible_time=None,
-                    n_feasible_found=0, n_incumbent_updates=0,
-                    iterations=0, perturbations=0, cuts_added=0, cuts_by_type={},
-                    face_probe_cuts=0, probe_vertex_cuts=0, fallback_cuts=0, time_sec=0.0,
-                    time_pump_sec=0.0, time_face_probe_sec=0.0,
-                    time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
-                    type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
-                    cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
-                    timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
-                    error_note=(note[-1] if note else f"exit {proc.returncode}")[:300])
-    return json.loads(proc.stdout.strip().splitlines()[-1])
+        row = _killed_row("error", mode, method, checkpoint_path,
+                           error_note=(note[-1] if note else f"exit {proc.returncode}")[:300])
+        row["time_wall_sec"] = time_wall_sec
+        return row
+    row = json.loads(proc.stdout.strip().splitlines()[-1])
+    row.setdefault("partial", False)
+    row["time_wall_sec"] = time_wall_sec
+    return row
 
 
 def _load_existing_keys(jsonl_path: Path, retry_failed: bool = False) -> set[tuple]:
@@ -172,6 +224,7 @@ def _write_config_sheet(path: Path, args: argparse.Namespace, mode: str) -> None
         ("methods", ",".join(args.methods)),
         ("mode", mode),
         ("time_limit", args.time_limit),
+        ("subprocess_grace_sec", args.subprocess_grace_sec),
         ("workers", args.workers),
         ("use_gurobi_seed", args.use_gseed),
         ("COMMON", json.dumps(COMMON)),
@@ -184,7 +237,8 @@ def _write_config_sheet(path: Path, args: argparse.Namespace, mode: str) -> None
 
 
 def build_parser(include_mode: bool = True, default_tag: str = "matrix",
-                  default_seeds: tuple[int, ...] = (0, 1, 2, 3, 4)) -> argparse.ArgumentParser:
+                  default_seeds: tuple[int, ...] = (0, 1, 2, 3, 4),
+                  default_time_limit: float = 300.0) -> argparse.ArgumentParser:
     """
     Shared CLI surface for run_matrix.py and the two mode-specific wrapper
     scripts (run_feasibility.py/run_optimality.py). `include_mode=False`
@@ -211,9 +265,16 @@ def build_parser(include_mode: bool = True, default_tag: str = "matrix",
                               "_load_existing_keys()/dedup_latest() treat a feasibility-mode row "
                               "and an optimality-mode row for the same key as duplicates of "
                               "each other.")
-    ap.add_argument("--time-limit", type=float, default=300.0,
+    ap.add_argument("--time-limit", type=float, default=default_time_limit,
                      help="per-run wall-clock budget in seconds, handed to feasibility_pump "
-                          "and to the subprocess timeout (+60s)")
+                          f"and to the subprocess timeout (+--subprocess-grace-sec) "
+                          f"(default: {default_time_limit})")
+    ap.add_argument("--subprocess-grace-sec", type=float, default=60.0,
+                     help="extra time beyond --time-limit before the external subprocess "
+                          "watchdog kills a run (safety net for unexpected hangs, not a "
+                          "second time budget for the algorithm itself -- see M19 in "
+                          "CLAUDE.md for how big an overshoot the internal time_limit check "
+                          "can still legitimately have). Default 60s, same as before M19.")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
                      help="parallel subprocess workers -- set to the CPU count PACE allocated "
                           "this job (default: local cpu_count - 1)")
@@ -275,6 +336,15 @@ def run_batch(args: argparse.Namespace, mode: str = "optimality",
 
     done = _load_existing_keys(jsonl_path, retry_failed=args.retry_failed)
 
+    # Checkpoint dir (M19): one file per (instance, method, seed) -- the
+    # same key run_batch()'s own resume/dedup logic already uses, so
+    # parallel workers (always distinct jobs) can never collide on a path.
+    checkpoint_dir = jsonl_path.parent / f"{jsonl_path.stem}_checkpoints"
+    checkpoint_dir.mkdir(parents=True, exist_ok=True)
+
+    def _checkpoint_path_for(p: Path, m: str, s: int) -> Path:
+        return checkpoint_dir / f"{base_name(p)}__{m}__{s}.json"
+
     jobs = [
         (p, m, s)
         for p in instances for m in args.methods for s in args.seeds
@@ -305,7 +375,8 @@ def run_batch(args: argparse.Namespace, mode: str = "optimality",
     n_done = 0
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         futs = {
-            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed, mode): (p, m, s)
+            ex.submit(run_one, p, m, s, args.time_limit, args.use_gseed, mode,
+                      _checkpoint_path_for(p, m, s), args.subprocess_grace_sec): (p, m, s)
             for p, m, s in jobs
         }
         for fut in as_completed(futs):
@@ -321,8 +392,10 @@ def run_batch(args: argparse.Namespace, mode: str = "optimality",
             row.setdefault("git_commit", git_short_hash())
             append_jsonl(jsonl_path, row)
             n_done += 1
+            t_sec = row.get("time_sec")
+            t_str = f"{t_sec:.2f}s" if t_sec is not None else "n/a"
             print(f"[{n_done}/{len(jobs)}] {row['instance']} / {m} / seed={s} "
-                  f"-> {row.get('reason')} ({row.get('time_sec', 0):.2f}s)")
+                  f"-> {row.get('reason')} ({t_str})")
 
     elapsed = time.perf_counter() - t_start
     print(f"Done: {n_done} runs in {elapsed:.1f}s ({elapsed / max(1, n_done):.2f}s/run avg).")

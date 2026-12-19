@@ -5,6 +5,8 @@ JSONL file.
 """
 from __future__ import annotations
 import argparse
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,7 +15,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
 from aggregate import append_jsonl  # noqa: E402
 import run_matrix  # noqa: E402
-from run_matrix import _load_existing_keys, build_parser  # noqa: E402
+import _run_matrix_worker as worker  # noqa: E402
+from run_matrix import _load_existing_keys, _killed_row, build_parser, run_one  # noqa: E402
 
 
 def _write_rows(path, rows):
@@ -122,3 +125,171 @@ class TestRunBatchModeGuard:
         monkeypatch.setattr(run_matrix, "_write_config_sheet", lambda *a, **k: None)
         monkeypatch.setattr(run_matrix, "rebuild_workbook", lambda *a, **k: None)
         run_matrix.run_batch(args, mode="feasibility")  # must not raise
+
+
+class TestMakeCheckpointWriter:
+    """_run_matrix_worker._make_checkpoint_writer (M19): throttled, atomic
+    checkpoint_fn builder passed to feasibility_pump()."""
+
+    def test_none_path_returns_none(self):
+        assert worker._make_checkpoint_writer(None) is None
+
+    def test_first_call_always_writes_regardless_of_monotonic_origin(self, tmp_path, monkeypatch):
+        # time.monotonic()'s reference point is arbitrary (often a large
+        # boot-relative value, not 0) -- the very first checkpoint call must
+        # still write, not be wrongly throttled against a literal 0.0 origin.
+        monkeypatch.setattr(worker.time, "monotonic", lambda: 123456.0)
+        path = tmp_path / "cp.json"
+        write = worker._make_checkpoint_writer(str(path))
+        write({"iterations": 1})
+        assert json.loads(path.read_text()) == {"iterations": 1}
+
+    def test_throttles_rapid_successive_writes(self, tmp_path, monkeypatch):
+        path = tmp_path / "cp.json"
+        clock = {"t": 0.0}
+        monkeypatch.setattr(worker.time, "monotonic", lambda: clock["t"])
+        write = worker._make_checkpoint_writer(str(path))
+
+        write({"iterations": 1})
+        assert json.loads(path.read_text())["iterations"] == 1
+
+        clock["t"] = 0.5  # within the 2s throttle window
+        write({"iterations": 2})
+        assert json.loads(path.read_text())["iterations"] == 1  # still the old value
+
+        clock["t"] = 5.0  # past the throttle window
+        write({"iterations": 3})
+        assert json.loads(path.read_text())["iterations"] == 3
+
+    def test_no_leftover_tmp_file_after_a_write(self, tmp_path):
+        path = tmp_path / "cp.json"
+        write = worker._make_checkpoint_writer(str(path))
+        write({"iterations": 1})
+        assert not path.with_suffix(path.suffix + ".tmp").exists()
+
+
+class TestRunJobCheckpointCleanup:
+    """_run_matrix_worker.run_job (M19): a stale checkpoint from a previous
+    killed attempt at the same path must never be mistaken for the current
+    attempt's progress, and a normal completion must leave no checkpoint
+    file behind."""
+
+    def test_stale_checkpoint_deleted_at_job_start(self, tmp_path):
+        from structural_fp.io import make_covering_milp
+        import gurobipy as gp
+
+        model = make_covering_milp(n=6)
+        inst_path = tmp_path / "inst.mps"
+        model.write(str(inst_path))
+
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({"iterations": 999}))  # stale leftover
+
+        worker.run_job(str(inst_path), "Plain", 0, 30.0, False, mode="feasibility",
+                        checkpoint_path=str(cp_path))
+        # Normal completion -- stale leftover gone, and no new one left behind.
+        assert not cp_path.exists()
+
+
+class TestKilledRowRecovery:
+    """run_matrix._killed_row (M19): recovers real partial stats from a
+    checkpoint on timeout/error, and never fabricates 0 for a field that's
+    genuinely unknown (distinguishing "really zero" from "lost/unrecorded")."""
+
+    def test_no_checkpoint_file_all_stat_fields_are_none(self, tmp_path):
+        row = _killed_row("timeout", "optimality", "Plain", tmp_path / "missing.json")
+        assert row["partial"] is False
+        assert row["reason"] == "timeout"
+        for field in ("iterations", "cuts_added", "time_sec", "perturbations"):
+            assert row[field] is None
+        assert row["time_sec"] is None  # never fabricated as 0.0 or time_limit
+
+    def test_valid_checkpoint_recovers_real_stats_and_sets_partial(self, tmp_path):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({
+            "iterations": 7, "cuts_added": 42, "perturbations": 2,
+            "cuts_by_type": {"VertexCut": 42}, "time_sec": 123.45,
+            "time_pump_sec": 10.0, "time_face_probe_sec": 90.0,
+            "time_structure_detect_sec": 20.0, "time_cut_insert_sec": 3.45,
+            "time_bound_sec": 0.0, "face_probe_cuts": 1, "probe_vertex_cuts": 0,
+            "fallback_cuts": 0, "best_obj": None, "bound": None,
+            "n_feasible_found": 0, "n_incumbent_updates": 0,
+        }))
+        row = _killed_row("timeout", "optimality", "Plain", cp_path)
+        assert row["partial"] is True
+        assert row["iterations"] == 7
+        assert row["cuts_added"] == 42
+        assert row["time_sec"] == 123.45
+        assert row["cuts_by_type"] == {"VertexCut": 42}
+        # Read-and-recover is one-shot: the checkpoint is consumed (never
+        # left around to be misread as belonging to a later attempt).
+        assert not cp_path.exists()
+
+    def test_corrupt_checkpoint_falls_back_to_none_not_misread(self, tmp_path):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text("{not valid json")  # e.g. killed mid-write
+        row = _killed_row("timeout", "optimality", "Plain", cp_path)
+        assert row["partial"] is False
+        assert row["iterations"] is None
+        assert not cp_path.exists()  # still cleaned up
+
+    def test_error_note_only_attached_for_error_reason(self, tmp_path):
+        row = _killed_row("error", "optimality", "Plain", tmp_path / "missing.json",
+                           error_note="boom")
+        assert row["error_note"] == "boom"
+        row2 = _killed_row("timeout", "optimality", "Plain", tmp_path / "missing.json")
+        assert "error_note" not in row2
+
+
+class TestRunOneWallClock:
+    """run_one (M19): a parent-measured time_wall_sec must always be
+    populated, on every path (success/timeout/error), and must never be
+    confused with FP-internal time_sec."""
+
+    def test_timeout_path_has_positive_wall_time(self, monkeypatch):
+        def fake_run(*args, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="x", timeout=kwargs.get("timeout", 1))
+        monkeypatch.setattr(run_matrix.subprocess, "run", fake_run)
+        row = run_one(Path("dummy.mps"), "Plain", 0, 10.0, False, "optimality")
+        assert row["reason"] == "timeout"
+        assert row["time_wall_sec"] is not None
+        assert row["time_wall_sec"] >= 0.0
+
+    def test_error_path_has_wall_time(self, monkeypatch):
+        class FakeProc:
+            returncode = 1
+            stdout = ""
+            stderr = "boom\n"
+        monkeypatch.setattr(run_matrix.subprocess, "run", lambda *a, **k: FakeProc())
+        row = run_one(Path("dummy.mps"), "Plain", 0, 10.0, False, "optimality")
+        assert row["reason"] == "error"
+        assert row["time_wall_sec"] is not None
+
+    def test_success_path_has_wall_time_and_passes_through_stdout(self, monkeypatch):
+        class FakeProc:
+            returncode = 0
+            stdout = json.dumps({"reason": "feasible", "time_sec": 3.3}) + "\n"
+            stderr = ""
+        monkeypatch.setattr(run_matrix.subprocess, "run", lambda *a, **k: FakeProc())
+        row = run_one(Path("dummy.mps"), "Plain", 0, 10.0, False, "optimality")
+        assert row["reason"] == "feasible"
+        assert row["time_sec"] == 3.3
+        assert row["time_wall_sec"] is not None
+        assert row["partial"] is False
+
+
+class TestBuildParserTimeLimitAndGrace:
+    def test_default_time_limit_is_overridable_per_wrapper(self):
+        args = build_parser(include_mode=False, default_time_limit=1800.0).parse_args([])
+        assert args.time_limit == 1800.0
+
+    def test_time_limit_still_explicitly_overridable(self):
+        args = build_parser(include_mode=False, default_time_limit=1800.0).parse_args(
+            ["--time-limit", "45"])
+        assert args.time_limit == 45.0
+
+    def test_subprocess_grace_sec_defaults_to_60_and_is_overridable(self):
+        args = build_parser().parse_args([])
+        assert args.subprocess_grace_sec == 60.0
+        args2 = build_parser().parse_args(["--subprocess-grace-sec", "120"])
+        assert args2.subprocess_grace_sec == 120.0

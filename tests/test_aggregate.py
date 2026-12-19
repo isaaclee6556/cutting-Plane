@@ -337,6 +337,7 @@ class TestFeasibilityRemarkAndDuration:
         ("time_limit", 0, "time limit"),
         ("skipped_genint", 0, "general integer"),
         ("error", 0, "error"),
+        ("timeout", 0, "watchdog"),
     ])
     def test_remark_covers_every_reason(self, reason, perturbations, expected_substr):
         from aggregate import _feasibility_remark
@@ -351,6 +352,18 @@ class TestFeasibilityRemarkAndDuration:
         row = {"reason": "error", "perturbations": 0, "error_note": "boom"}
         remark = _feasibility_remark(row)
         assert "error" in remark and "boom" in remark
+
+    def test_remark_notes_partial_results_from_checkpoint(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "timeout", "perturbations": 0, "partial": True}
+        remark = _feasibility_remark(row)
+        assert "checkpoint" in remark
+        assert "did not finish normally" in remark
+
+    def test_remark_no_partial_note_for_a_normal_completion(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0, "partial": False}
+        assert "checkpoint" not in _feasibility_remark(row)
 
 
 class TestRebuildFeasibilityWorkbook:
@@ -377,6 +390,7 @@ class TestRebuildFeasibilityWorkbook:
             "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
             "time_sec", "time_pump_sec", "time_face_probe_sec",
             "time_structure_detect_sec", "time_cut_insert_sec",
+            "time_wall_sec", "partial",
         )
         data = dict(zip(headers, rows[1]))
         assert data["Instance"] == "i1"

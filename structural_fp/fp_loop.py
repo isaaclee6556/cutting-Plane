@@ -496,7 +496,12 @@ class FPResult:
     solution      : {var_name: int_value} for integer variables when
                     feasible, None otherwise (the best incumbent's integer
                     part, in optimality mode).
-    iterations    : number of pump iterations executed (1-based).
+    iterations    : number of pump iterations executed (1-based). On a
+                    reason="time_limit" result from one of the intra-
+                    iteration checks (M19), this is the iteration whose own
+                    visit/feasibility-check fully completed -- any
+                    still-in-progress face-probe/cut-generation work for the
+                    *next* one is simply not counted (never half-counted).
     reason        : "feasible" | "cycle" | "lp_infeasible" | "max_iter"
                     (mode="feasibility"), or "optimal" | "infeasible" |
                     "unbounded" | "cycle" | "max_iter" | "time_limit"
@@ -625,6 +630,7 @@ def feasibility_pump(
     time_limit: Optional[float] = None,
     obj_tol: Optional[float] = None,
     gurobi_seed: Optional[int] = None,
+    checkpoint_fn: Optional[Callable[[dict], None]] = None,
 ) -> FPResult:
     """
     Feasibility pump with optional structural cuts, cycle-breaking
@@ -683,10 +689,41 @@ def feasibility_pump(
                            bound proves the incumbent -- or infeasibility -- or
                            it gives up via cycle/max_iter/time_limit). See
                            FPResult's optimality-mode fields.
-    time_limit            : overall wall-clock budget in seconds. Checked once
-                           per iteration and also handed to Gurobi as each
-                           solve's own TimeLimit, so a single slow solve can't
-                           blow far past the budget. None (default) = no limit.
+    time_limit            : overall wall-clock budget in seconds. Checked at
+                           the top of every iteration *and* at several points
+                           within an iteration (before/within the face-probe
+                           corner loop, before/within inserting probed corners
+                           into the StructureIndex, before generating/adding
+                           structural cuts, within the cut-insertion loop --
+                           M19), and also handed to Gurobi as each solve's own
+                           TimeLimit. Without the intra-iteration checks, a
+                           single iteration's face-probe/structure-detection/
+                           dominance-pruning work (none of which is itself
+                           interruptible mid-call) could by itself run far
+                           past the budget on a large instance -- confirmed
+                           empirically (one iteration taking 487s against a
+                           75s budget) before this fix. A time_limit bail
+                           mid-iteration reports `iterations` as the last
+                           iteration whose own visit/feasibility-check fully
+                           completed; partially-done work within the current
+                           iteration (an incomplete face-probe, cuts not yet
+                           generated/added) is simply not counted -- always
+                           safe, since fewer cuts/visits is never incorrect,
+                           just less thorough. None (default) = no limit.
+    checkpoint_fn         : optional callback invoked (M19), roughly once per
+                           iteration and at each of the intra-iteration points
+                           above, with a dict snapshot of the same accumulators
+                           FPResult would report if the run stopped right now
+                           (iterations, cuts_added, cuts_by_type, perturbations,
+                           fallback_cuts, face_probe_cuts, probe_vertex_cuts,
+                           the 5 timing buckets, and -- mode="optimality" --
+                           best_obj/bound/n_feasible_found/n_incumbent_updates).
+                           Meant for an external caller (e.g. a subprocess
+                           worker) to persist periodically, so a process killed
+                           externally mid-run still has a real partial record
+                           on disk instead of nothing. None (default) = no-op;
+                           calling it never changes what feasibility_pump()
+                           itself computes or returns.
     obj_tol               : minimum improvement (in the original objective's
                            own units) required for a new incumbent to count as
                            "better", and slack in the optimality bound check.
@@ -845,6 +882,46 @@ def feasibility_pump(
             time_bound_sec=t_bound,
         )
 
+    def _time_limit_result(iterations: int) -> FPResult:
+        """
+        The "ran out of time" result (M19) -- same construction the
+        top-of-loop check always returned, now reused by the finer-grained
+        checks added below it instead of re-duplicating this a 5th/6th/7th
+        time. mode="optimality" already has this exact logic in _finish();
+        mode="feasibility" doesn't go through _finish() (its FPResult has
+        feasible=False/no best_solution by construction, not whatever U/
+        best_solution happen to hold), so it's built directly here, matching
+        every existing feasibility-mode time_limit return byte-for-byte.
+        """
+        if mode == "optimality":
+            return _finish("time_limit", iterations)
+        return FPResult(False, None, iterations, "time_limit", history,
+                        total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
+                        probe_vertex_cuts=probe_vertex_cuts, time_sec=_elapsed(),
+                        time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+                        time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert,
+                        time_bound_sec=t_bound)
+
+    def _checkpoint(k: int) -> None:
+        """
+        Report current progress to checkpoint_fn (M19), if given -- a
+        snapshot of exactly the accumulators _finish()/_time_limit_result()
+        would use if asked for a result right now. No-op by default; never
+        changes what feasibility_pump() itself computes.
+        """
+        if checkpoint_fn is None:
+            return
+        checkpoint_fn(dict(
+            iterations=k, cuts_added=total_cuts, perturbations=n_perturbations,
+            cuts_by_type=dict(cuts_by_type), fallback_cuts=fallback_cuts,
+            face_probe_cuts=face_probe_cuts, probe_vertex_cuts=probe_vertex_cuts,
+            time_sec=_elapsed(), time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
+            time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert,
+            time_bound_sec=t_bound,
+            best_obj=U, bound=bound, n_feasible_found=n_feasible_found,
+            n_incumbent_updates=n_incumbent_updates,
+        ))
+
     # Initial LP solve
     history: list[tuple] = []
     total_cuts = 0
@@ -867,9 +944,7 @@ def feasibility_pump(
     t_pump += time.perf_counter() - _t0
     kind0 = _solve_status_kind(relax)
     if kind0 == "time_limit":
-        if mode == "optimality":
-            return _finish("time_limit", 0)
-        return FPResult(False, None, 0, "time_limit", time_sec=_elapsed(), time_pump_sec=t_pump)
+        return _time_limit_result(0)
     if kind0 != "optimal":
         if mode == "optimality":
             # Only a genuine INFEASIBLE status proves infeasibility; an
@@ -905,16 +980,9 @@ def feasibility_pump(
     added_row_keys: set[tuple] = set()
 
     for k in range(max_iter):
-        elapsed = _elapsed()
-        if time_limit is not None and elapsed >= time_limit:
-            if mode == "optimality":
-                return _finish("time_limit", k)
-            return FPResult(False, None, k, "time_limit", history,
-                            total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                            probe_vertex_cuts=probe_vertex_cuts, time_sec=elapsed,
-                            time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
-                            time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert,
-                            time_bound_sec=t_bound)
+        if time_limit is not None and _elapsed() >= time_limit:
+            return _time_limit_result(k)
+        _checkpoint(k)
 
         x_hat = {v.VarName: v.X for v in relax.getVars()}
 
@@ -1001,13 +1069,7 @@ def feasibility_pump(
             t_pump += time.perf_counter() - _t0
             kind = _solve_status_kind(relax)
             if kind == "time_limit":
-                if mode == "optimality":
-                    return _finish("time_limit", k + 1)
-                return FPResult(False, None, k + 1, "time_limit", history,
-                                total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
-                                probe_vertex_cuts=probe_vertex_cuts, time_sec=_elapsed(),
-                                time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
-                                time_structure_detect_sec=t_detect, time_cut_insert_sec=t_cut_insert)
+                return _time_limit_result(k + 1)
             if kind != "optimal":
                 if mode == "optimality":
                     # Only a genuine INFEASIBLE status is a proof (the region
@@ -1032,6 +1094,17 @@ def feasibility_pump(
         # Step 5 — face probe (cut_mode-independent, M12) + cut generation
         # (cut_mode-dependent: "structural" | "nogood" | "none").
         z_mask = _to_bitmask(z_dict, sorted_ivars)
+
+        # M19: face-probe/structure-detection/cut-insertion below are each
+        # individually uncapped (not themselves interruptible mid-call), so
+        # check the budget immediately before starting any of them -- see
+        # time_limit's docstring above for why this matters on a large
+        # instance. z itself is already visited/recorded in `history` by
+        # this point, hence iterations=k+1 (matches every other "after
+        # visiting z" return path below).
+        if time_limit is not None and _elapsed() >= time_limit:
+            return _time_limit_result(k + 1)
+        _checkpoint(k + 1)
 
         if probe_k > 0 and probe_free_positions:
             # Clamp to the number of directions actually fractional at x_hat.
@@ -1073,6 +1146,10 @@ def feasibility_pump(
             if mode == "feasibility":
                 feasible_corner = None
                 for combo in range(1 << k_eff):
+                    if time_limit is not None and _elapsed() >= time_limit:
+                        t_face_probe += time.perf_counter() - _t0
+                        return _time_limit_result(k + 1)
+                    _checkpoint(k + 1)
                     corner_mask = z_mask
                     for j, pos in enumerate(face_positions):
                         if (combo >> j) & 1:
@@ -1112,6 +1189,10 @@ def feasibility_pump(
                 # ends up excluded either way: infeasible, or feasible
                 # but not an improvement) -- UNLESS any_corner_unknown.
                 for combo in range(1 << k_eff):
+                    if time_limit is not None and _elapsed() >= time_limit:
+                        t_face_probe += time.perf_counter() - _t0
+                        return _time_limit_result(k + 1)
+                    _checkpoint(k + 1)
                     corner_mask = z_mask
                     for j, pos in enumerate(face_positions):
                         if (combo >> j) & 1:
@@ -1149,6 +1230,16 @@ def feasibility_pump(
                 # detection rule built on top of it (Square/Star/Tulip/...)
                 # implicitly assumes every point in idx.H is proven excluded.
                 for cm in corner_masks:
+                    if time_limit is not None and _elapsed() >= time_limit:
+                        # Each insert() call is itself uncapped and can be
+                        # the single largest cost on a big instance (M19) --
+                        # stop feeding it more corners rather than finish the
+                        # batch. The face-spanning CubeCut below requires
+                        # every corner inserted, so it's simply not added
+                        # this iteration -- always safe, just less thorough.
+                        t_detect += time.perf_counter() - _t0
+                        return _time_limit_result(k + 1)
+                    _checkpoint(k + 1)
                     idx.insert(cm)
                 t_detect += time.perf_counter() - _t0
 
@@ -1207,6 +1298,13 @@ def feasibility_pump(
             # done above); no cuts of any kind.
 
         if cut_mode == "structural":
+            # M19: idx.insert()/cuts_from_index()/dominance_prune() below are
+            # each individually uncapped -- see the check before the
+            # face-probe block above for why this matters on a large or
+            # long-cycling instance (dominance_prune's cost grows with the
+            # *entire* accumulated cut history, not just this iteration's).
+            if time_limit is not None and _elapsed() >= time_limit:
+                return _time_limit_result(k + 1)
             _t0 = time.perf_counter()
             idx.insert(z_mask)
             all_cuts = cuts_from_index(idx)
@@ -1244,6 +1342,15 @@ def feasibility_pump(
             #     those don't already compare equal as dataclasses).
             n_added = 0
             for cut in selected:
+                if time_limit is not None and _elapsed() >= time_limit:
+                    # Stop adding the remaining selected cuts (fewer cuts is
+                    # always valid, just less thorough) -- including skipping
+                    # the cover-guarantee fallback below, which only matters
+                    # for a *continuing* run; this run is ending now anyway.
+                    total_cuts += n_added
+                    t_cut_insert += time.perf_counter() - _t0
+                    return _time_limit_result(k + 1)
+                _checkpoint(k + 1)
                 if cut in added_symbolic:
                     continue
                 coeffs, rhs = cut.to_inequality()
