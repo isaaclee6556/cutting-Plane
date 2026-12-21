@@ -14,8 +14,10 @@ Result/Time/Remark) plus the 5 per-phase timing columns, with no Config/Per
 Instance/Per Method/Paired Stats sheets -- those are either optimality-only
 concepts or new sheets the old feasibility pipeline never had.
 
-Default --seeds is [0] (single run), matching the old pipeline's behavior
-(it never varied seeds at all) -- pass --seeds explicitly for more.
+Default --seeds is [0, 1, 2, 3, 4] (M21: --seeds now selects the FP
+perturbation seed, with Gurobi Seed fixed at 0 for every run regardless
+of method or seed -- see methods.resolve_seeds()) -- pass a single value
+(e.g. --seeds 0) for a quicker single-seed run.
 
 Default --time-limit is 1800s (30 min) per (instance, method, seed) -- the
 main Feasibility experiment's budget (M19); pass --time-limit explicitly to
@@ -42,7 +44,7 @@ DEFAULT_OUT_DIR = Path(__file__).parent / "results" / "feasibility"
 
 
 def main() -> None:
-    ap = build_parser(include_mode=False, default_tag="feasibility", default_seeds=(0,),
+    ap = build_parser(include_mode=False, default_tag="feasibility", default_seeds=(0, 1, 2, 3, 4),
                        default_time_limit=1800.0)
     args = ap.parse_args()
     run_batch(args, mode="feasibility", rebuild_fn=rebuild_feasibility_workbook,

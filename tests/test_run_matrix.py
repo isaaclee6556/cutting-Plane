@@ -17,6 +17,9 @@ from aggregate import append_jsonl  # noqa: E402
 import run_matrix  # noqa: E402
 import _run_matrix_worker as worker  # noqa: E402
 from run_matrix import _load_existing_keys, _killed_row, build_parser, run_one  # noqa: E402
+from methods import METHOD_ORDER  # noqa: E402
+
+from structural_fp.fp_loop import feasibility_pump  # noqa: E402
 
 
 def _write_rows(path, rows):
@@ -111,6 +114,7 @@ class TestRunBatchModeGuard:
         append_jsonl(out_path.with_suffix(".xlsx.jsonl"), {
             "instance": "i1", "method": "Plain", "seed": 0,
             "mode": "feasibility", "reason": "feasible",
+            "fp_seed": 0, "gurobi_seed": 0,
         })
         monkeypatch.setattr(run_matrix, "discover_instances",
                              lambda d: [Path("i1.mps")])
@@ -357,3 +361,190 @@ class TestRunOneStaleCheckpointAndMalformedStdout:
         assert row["reason"] == "error"
         assert row["time_wall_sec"] is not None
         assert "error_note" in row
+
+
+# ---------------------------------------------------------------------------
+# M21: Feasibility seed redesign -- --seeds now means FP perturbation seed,
+# Gurobi Seed fixed at 0; optimality mode's seed handling is unchanged.
+# ---------------------------------------------------------------------------
+
+def _write_instance(tmp_path, model, name="inst.mps"):
+    p = tmp_path / name
+    model.write(str(p))
+    return p
+
+
+class TestRunOneSeedFields:
+    """run_one() attaches fp_seed/gurobi_seed to every returned row
+    (success, timeout, error) -- derived from resolve_seeds(), independent
+    of whether the worker subprocess itself got to report anything."""
+
+    def test_success_row_reports_resolved_seeds(self, monkeypatch):
+        class FakeProc:
+            returncode = 0
+            stdout = json.dumps({"reason": "feasible", "seed": 3}) + "\n"
+            stderr = ""
+        monkeypatch.setattr(run_matrix.subprocess, "run", lambda *a, **k: FakeProc())
+        row = run_one(Path("dummy.mps"), "Plain", 3, 10.0, True, "feasibility")
+        assert row["fp_seed"] == 3
+        assert row["gurobi_seed"] == 0
+
+    def test_timeout_row_reports_resolved_seeds(self, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="x", timeout=kwargs.get("timeout", 1))
+        monkeypatch.setattr(run_matrix.subprocess, "run", fake_run)
+        row = run_one(Path("dummy.mps"), "Plain", 4, 10.0, True, "feasibility")
+        assert row["fp_seed"] == 4
+        assert row["gurobi_seed"] == 0
+
+    def test_optimality_row_still_reports_old_scheme_seeds(self, monkeypatch):
+        def fake_run(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd="x", timeout=kwargs.get("timeout", 1))
+        monkeypatch.setattr(run_matrix.subprocess, "run", fake_run)
+        row = run_one(Path("dummy.mps"), "Plain", 4, 10.0, True, "optimality")
+        assert row["fp_seed"] == 42
+        assert row["gurobi_seed"] == 4
+
+
+class TestOldSeedSchemeGuard:
+    """run_batch() must refuse to resume a feasibility JSONL that already
+    has rows from the pre-M21 scheme (FP seed fixed at 42, Gurobi seed
+    varying) -- same `seed` integer, different actual run."""
+
+    def test_rejects_pre_m21_feasibility_rows(self, tmp_path, monkeypatch):
+        out_path = tmp_path / "out.xlsx"
+        append_jsonl(out_path.with_suffix(".xlsx.jsonl"), {
+            "instance": "i1", "method": "Plain", "seed": 0,
+            "mode": "feasibility", "reason": "feasible",
+            # pre-M21 rows never had fp_seed/gurobi_seed at all
+        })
+        monkeypatch.setattr(run_matrix, "discover_instances",
+                             lambda d: [Path("i1.mps")])
+        args = argparse.Namespace(
+            dir=Path("."), limit=None, instances=None, seeds=[0], methods=["Plain"],
+            time_limit=10.0, workers=1, out=out_path, tag="x", yes=True,
+            retry_failed=False, use_gseed=True,
+        )
+        with pytest.raises(SystemExit, match="pre-seed-redesign"):
+            run_matrix.run_batch(args, mode="feasibility")
+
+    def test_accepts_m21_feasibility_rows(self, tmp_path, monkeypatch):
+        out_path = tmp_path / "out.xlsx"
+        append_jsonl(out_path.with_suffix(".xlsx.jsonl"), {
+            "instance": "i1", "method": "Plain", "seed": 0,
+            "mode": "feasibility", "reason": "feasible",
+            "fp_seed": 0, "gurobi_seed": 0,
+        })
+        monkeypatch.setattr(run_matrix, "discover_instances",
+                             lambda d: [Path("i1.mps")])
+        args = argparse.Namespace(
+            dir=Path("."), limit=None, instances=None, seeds=[0], methods=["Plain"],
+            time_limit=10.0, subprocess_grace_sec=60.0, workers=1, out=out_path, tag="x",
+            yes=True, retry_failed=False, use_gseed=True,
+        )
+        monkeypatch.setattr(run_matrix, "_write_config_sheet", lambda *a, **k: None)
+        monkeypatch.setattr(run_matrix, "rebuild_workbook", lambda *a, **k: None)
+        run_matrix.run_batch(args, mode="feasibility")  # must not raise
+
+    def test_skipped_genint_rows_are_exempt(self, tmp_path, monkeypatch):
+        # A deterministic skip never depended on the seed scheme, so an
+        # old-style skipped_genint row (no fp_seed/gurobi_seed) must not
+        # by itself block resuming under the new scheme.
+        out_path = tmp_path / "out.xlsx"
+        append_jsonl(out_path.with_suffix(".xlsx.jsonl"), {
+            "instance": "i1", "method": "NoGood", "seed": 0,
+            "mode": "feasibility", "reason": "skipped_genint",
+        })
+        monkeypatch.setattr(run_matrix, "discover_instances",
+                             lambda d: [Path("i1.mps")])
+        args = argparse.Namespace(
+            dir=Path("."), limit=None, instances=None, seeds=[0], methods=["NoGood"],
+            time_limit=10.0, subprocess_grace_sec=60.0, workers=1, out=out_path, tag="x",
+            yes=True, retry_failed=False, use_gseed=True,
+        )
+        monkeypatch.setattr(run_matrix, "_write_config_sheet", lambda *a, **k: None)
+        monkeypatch.setattr(run_matrix, "rebuild_workbook", lambda *a, **k: None)
+        run_matrix.run_batch(args, mode="feasibility")  # must not raise
+
+
+class TestFeasibilitySeedEndToEnd:
+    """worker.run_job() end-to-end, through real feasibility_pump() calls --
+    verifies the actual applied seeds, reproducibility, worker/parallel-
+    order independence, and that distinct FP seeds really do drive
+    distinct perturbation noise on an instance that actually perturbs."""
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_seeds_0_to_4_resolve_to_fp_seed_equal_seed_gurobi_seed_zero(self, tmp_path, seed):
+        from structural_fp.io import make_covering_milp
+        inst_path = _write_instance(tmp_path, make_covering_milp(n=6))
+        row = worker.run_job(str(inst_path), "Plain", seed, 30.0, True, mode="feasibility")
+        assert row["fp_seed"] == seed
+        assert row["gurobi_seed"] == 0
+
+    def test_repeated_run_same_seed_reproduces_algorithm_result(self, tmp_path):
+        # No time pressure (time_limit generous relative to instance size),
+        # so the comparison isn't sensitive to wall-clock noise.
+        from structural_fp.io import make_random_covering_milp
+        inst_path = _write_instance(tmp_path, make_random_covering_milp(n=16, m=8, seed=2))
+        row1 = worker.run_job(str(inst_path), "Struct+P3", 1, 60.0, True, mode="feasibility")
+        row2 = worker.run_job(str(inst_path), "Struct+P3", 1, 60.0, True, mode="feasibility")
+        for field in ("reason", "iterations", "cuts_added", "perturbations", "feasible"):
+            assert row1[field] == row2[field], f"{field} differed: {row1[field]!r} vs {row2[field]!r}"
+
+    def test_run_order_does_not_affect_per_seed_result(self, tmp_path):
+        # Simulates different --workers/parallel-completion orders: running
+        # seed=0 then seed=1, vs seed=1 then seed=0, must give each seed
+        # the same result regardless of which ran "first" in this process
+        # (each feasibility_pump() call owns a fresh, local random.Random
+        # instance -- no shared/global RNG state between jobs).
+        from structural_fp.io import make_random_covering_milp
+        inst_path = _write_instance(tmp_path, make_random_covering_milp(n=16, m=8, seed=2))
+
+        a0 = worker.run_job(str(inst_path), "NoGood+P3", 0, 60.0, True, mode="feasibility")
+        a1 = worker.run_job(str(inst_path), "NoGood+P3", 1, 60.0, True, mode="feasibility")
+        b1 = worker.run_job(str(inst_path), "NoGood+P3", 1, 60.0, True, mode="feasibility")
+        b0 = worker.run_job(str(inst_path), "NoGood+P3", 0, 60.0, True, mode="feasibility")
+
+        for field in ("reason", "iterations", "cuts_added", "perturbations"):
+            assert a0[field] == b0[field]
+            assert a1[field] == b1[field]
+
+    def test_all_9_methods_get_identical_seed_pair_for_a_given_seed(self, tmp_path):
+        from structural_fp.io import make_covering_milp
+        inst_path = _write_instance(tmp_path, make_covering_milp(n=6))
+        rows = [
+            worker.run_job(str(inst_path), m, 2, 30.0, True, mode="feasibility")
+            for m in METHOD_ORDER
+        ]
+        assert {(r["fp_seed"], r["gurobi_seed"]) for r in rows} == {(2, 0)}
+
+    def test_different_fp_seeds_drive_different_perturbation_noise(self, monkeypatch):
+        # Directly inspects the noise _set_perturbed_objective() actually
+        # injects (via the resulting LP objective coefficients) for two
+        # different random_seed values on an instance built to cycle --
+        # a property of the RNG sequence itself, not of whatever the
+        # algorithm's eventual outcome happens to be (never asserts that
+        # two different seeds *must* produce different final results).
+        import structural_fp.fp_loop as fp_loop_mod
+        from structural_fp.io import make_fractional_cycle_milp
+
+        def capture_first_perturbation(seed):
+            real = fp_loop_mod._set_perturbed_objective
+            captured = []
+
+            def spy(relax, int_vars, z_dict, rng, scale):
+                real(relax, int_vars, z_dict, rng, scale)
+                relax.update()  # flush the pending setObjective() before reading .Obj
+                if not captured:
+                    captured.append([relax.getVarByName(n).Obj for n in int_vars])
+            monkeypatch.setattr(fp_loop_mod, "_set_perturbed_objective", spy)
+            feasibility_pump(
+                make_fractional_cycle_milp(), max_iter=20, time_limit=30.0,
+                max_perturbations=1, perturb_scale=0.5, random_seed=seed,
+            )
+            return captured[0] if captured else None
+
+        coeffs_seed0 = capture_first_perturbation(0)
+        coeffs_seed1 = capture_first_perturbation(1)
+        assert coeffs_seed0 is not None and coeffs_seed1 is not None
+        assert coeffs_seed0 != coeffs_seed1

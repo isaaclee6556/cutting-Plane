@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "experiments"))
-from methods import METHODS, METHOD_ORDER, COMMON, fp_kwargs  # noqa: E402
+from methods import METHODS, METHOD_ORDER, COMMON, fp_kwargs, resolve_seeds  # noqa: E402
 
 from structural_fp.fp_loop import feasibility_pump, FPResult
 from structural_fp.io import make_random_covering_milp
@@ -61,6 +61,44 @@ class TestFpKwargsTranslation:
         assert kwargs["max_iter"] == 10
         assert kwargs["random_seed"] == 7
         assert kwargs["mode"] == "optimality"  # still inherited from COMMON
+
+
+class TestResolveSeeds:
+    """M21 seed redesign: feasibility mode's --seeds now means the FP
+    perturbation seed (Gurobi Seed fixed at 0); optimality mode is
+    unchanged (FP seed fixed at 42, Gurobi Seed = --seeds iff
+    use_gurobi_seed)."""
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_feasibility_mode_seed_is_fp_seed_gurobi_fixed_at_zero(self, seed):
+        fp_seed, gurobi_seed = resolve_seeds("feasibility", seed)
+        assert fp_seed == seed
+        assert gurobi_seed == 0
+
+    def test_feasibility_mode_ignores_use_gurobi_seed_flag(self):
+        # Gurobi Seed is always 0 in feasibility mode, regardless of the
+        # --gurobi-seed/--no-gurobi-seed flag (that flag is an
+        # optimality-mode-only knob).
+        assert resolve_seeds("feasibility", 3, use_gurobi_seed=True) == (3, 0)
+        assert resolve_seeds("feasibility", 3, use_gurobi_seed=False) == (3, 0)
+
+    @pytest.mark.parametrize("seed", [0, 1, 2, 3, 4])
+    def test_optimality_mode_unchanged_fp_seed_fixed_gurobi_varies(self, seed):
+        fp_seed, gurobi_seed = resolve_seeds("optimality", seed, use_gurobi_seed=True)
+        assert fp_seed == 42
+        assert gurobi_seed == seed
+
+    def test_optimality_mode_no_gurobi_seed_leaves_it_none(self):
+        fp_seed, gurobi_seed = resolve_seeds("optimality", 2, use_gurobi_seed=False)
+        assert fp_seed == 42
+        assert gurobi_seed is None
+
+    def test_same_seed_pairing_applied_identically_across_all_9_methods(self):
+        # Fair paired comparison (research goal, section 1): for a fixed
+        # seed index, every method must receive the exact same (fp_seed,
+        # gurobi_seed) pair in feasibility mode.
+        pairs = {resolve_seeds("feasibility", 2) for _ in METHOD_ORDER}
+        assert pairs == {(2, 0)}
 
 
 class TestEveryMethodActuallyRuns:

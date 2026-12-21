@@ -15,6 +15,14 @@ parent can recover real partial stats instead of an all-zero row -- see
 run_matrix.py's run_one() for the recovery side. Deleted on a normal return;
 any stale file from a previous killed attempt at this exact path is deleted
 at the start, so it's never misread as belonging to the current attempt.
+
+seed/use_gurobi_seed -> actual (fp_seed, gurobi_seed) (M21): see
+methods.resolve_seeds() -- feasibility mode treats `seed` as the FP
+perturbation seed with Gurobi Seed fixed at 0; optimality mode is
+unchanged (FP seed fixed at 42, Gurobi Seed = `seed` iff use_gurobi_seed).
+Both resolved values are always included in the returned row (fp_seed/
+gurobi_seed), even for skipped_genint, so the actually-applied seeds are
+traceable regardless of outcome.
 """
 from __future__ import annotations
 import datetime
@@ -31,7 +39,7 @@ from gurobipy import GRB
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from methods import METHODS, fp_kwargs  # noqa: E402
+from methods import METHODS, fp_kwargs, resolve_seeds  # noqa: E402
 from structural_fp.fp_loop import feasibility_pump  # noqa: E402
 
 EMPTY_ROW = dict(
@@ -45,6 +53,7 @@ EMPTY_ROW = dict(
     time_pump_sec=0.0, time_face_probe_sec=0.0,
     time_structure_detect_sec=0.0, time_cut_insert_sec=0.0, time_bound_sec=0.0,
     partial=False,
+    fp_seed=None, gurobi_seed=None,
 )
 
 # Post-ship review item 4: this is a MINIMUM disk-write interval, not a
@@ -128,6 +137,7 @@ def run_job(instance_path: str, method_name: str, seed: int,
 
     spec = METHODS[method_name]
     cut_mode, probe_k = spec["cut_mode"], spec["probe_k"]
+    fp_seed, gurobi_seed = resolve_seeds(mode, seed, use_gurobi_seed)
 
     meta = dict(
         type=inst_type, n_bin=n_bin, n_cont=n_cont, n_cons=n_cons,
@@ -141,14 +151,14 @@ def run_job(instance_path: str, method_name: str, seed: int,
     # restriction stays regardless of method (matches run_all_benchmarks.py's
     # existing skipped_genint policy).
     if n_genint > 0 and not (cut_mode == "none" and probe_k == 0):
-        row = dict(EMPTY_ROW, reason="skipped_genint")
+        row = dict(EMPTY_ROW, reason="skipped_genint", fp_seed=fp_seed, gurobi_seed=gurobi_seed)
         return dict(meta, **row)
 
     checkpoint_fn = _make_checkpoint_writer(checkpoint_path)
-    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=42, mode=mode,
+    kwargs = fp_kwargs(method_name, time_limit=time_limit, random_seed=fp_seed, mode=mode,
                         checkpoint_fn=checkpoint_fn)
-    if use_gurobi_seed:
-        kwargs["gurobi_seed"] = seed
+    if gurobi_seed is not None:
+        kwargs["gurobi_seed"] = gurobi_seed
     res = feasibility_pump(model, **kwargs)
     row = dict(
         reason=res.reason, feasible=res.feasible, proved_optimal=res.proved_optimal,
@@ -162,7 +172,7 @@ def run_job(instance_path: str, method_name: str, seed: int,
         time_pump_sec=res.time_pump_sec, time_face_probe_sec=res.time_face_probe_sec,
         time_structure_detect_sec=res.time_structure_detect_sec,
         time_cut_insert_sec=res.time_cut_insert_sec, time_bound_sec=res.time_bound_sec,
-        partial=False,
+        partial=False, fp_seed=fp_seed, gurobi_seed=gurobi_seed,
     )
     if checkpoint_path is not None:
         # Normal return -- nothing left to recover from, clean up (never

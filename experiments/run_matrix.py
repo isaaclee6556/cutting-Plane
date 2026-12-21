@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from methods import METHODS, METHOD_ORDER, COMMON  # noqa: E402
+from methods import METHODS, METHOD_ORDER, COMMON, resolve_seeds  # noqa: E402
 from aggregate import (  # noqa: E402
     jsonl_path_for, read_jsonl, append_jsonl, rebuild_workbook,
 )
@@ -98,7 +98,8 @@ _CHECKPOINT_FIELDS = (
 
 
 def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[Path],
-                 error_note: Optional[str] = None) -> dict:
+                 error_note: Optional[str] = None,
+                 fp_seed: Optional[int] = None, gurobi_seed: Optional[int] = None) -> dict:
     """
     Build the row for a subprocess that never returned a normal result
     (external timeout or non-zero exit) -- reason stays "timeout"/"error"
@@ -108,6 +109,12 @@ def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[P
     "lost because nothing was ever checkpointed" are never confused (a run
     killed before its first checkpoint, e.g. during model loading, truly has
     no recoverable stats at all).
+
+    fp_seed/gurobi_seed (M21): the worker never got to report these itself
+    (it died or produced nothing usable), but they're fully determined by
+    the job's own (mode, seed, use_gurobi_seed) via methods.resolve_seeds()
+    -- the caller (run_one()) passes them straight through so the actually-
+    intended seeds stay traceable even for a killed/errored run.
     """
     base = dict(reason=reason, feasible=False, proved_optimal=False,
                 best_obj=None, bound=None, gap=None,
@@ -121,7 +128,7 @@ def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[P
                 type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
                 cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                 timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
-                partial=False)
+                partial=False, fp_seed=fp_seed, gurobi_seed=gurobi_seed)
     if error_note is not None:
         base["error_note"] = error_note
 
@@ -155,6 +162,11 @@ def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[P
 def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_gseed: bool,
             mode: str = "optimality", checkpoint_path: Optional[Path] = None,
             subprocess_grace_sec: float = 60.0) -> dict:
+    # M21: resolved independently of whatever the worker subprocess itself
+    # manages to report -- a killed/errored run still gets its actually-
+    # intended seeds recorded (see _killed_row's fp_seed/gurobi_seed note).
+    fp_seed, gurobi_seed = resolve_seeds(mode, seed, use_gseed)
+
     cmd = [sys.executable, str(WORKER), str(instance_path), method, str(seed),
            str(time_limit), "1" if use_gseed else "0", mode]
     if checkpoint_path is not None:
@@ -174,14 +186,16 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
             timeout=time_limit + subprocess_grace_sec,
         )
     except subprocess.TimeoutExpired:
-        row = _killed_row("timeout", mode, method, checkpoint_path)
+        row = _killed_row("timeout", mode, method, checkpoint_path,
+                           fp_seed=fp_seed, gurobi_seed=gurobi_seed)
         row["time_wall_sec"] = time.perf_counter() - t0
         return row
     time_wall_sec = time.perf_counter() - t0
     if proc.returncode != 0 or not proc.stdout.strip():
         note = (proc.stderr or "").strip().splitlines()
         row = _killed_row("error", mode, method, checkpoint_path,
-                           error_note=(note[-1] if note else f"exit {proc.returncode}")[:300])
+                           error_note=(note[-1] if note else f"exit {proc.returncode}")[:300],
+                           fp_seed=fp_seed, gurobi_seed=gurobi_seed)
         row["time_wall_sec"] = time_wall_sec
         return row
     try:
@@ -195,10 +209,16 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
         # that could otherwise still carry a usable checkpoint. Treat it
         # the same as any other worker-side failure instead.
         row = _killed_row("error", mode, method, checkpoint_path,
-                           error_note=proc.stdout.strip().splitlines()[-1][:300])
+                           error_note=proc.stdout.strip().splitlines()[-1][:300],
+                           fp_seed=fp_seed, gurobi_seed=gurobi_seed)
         row["time_wall_sec"] = time_wall_sec
         return row
     row.setdefault("partial", False)
+    # The worker already includes its own fp_seed/gurobi_seed (computed the
+    # same way, from the same inputs) -- setdefault only fills them in for
+    # an older worker/row shape that didn't, never overrides a real value.
+    row.setdefault("fp_seed", fp_seed)
+    row.setdefault("gurobi_seed", gurobi_seed)
     row["time_wall_sec"] = time_wall_sec
     return row
 
@@ -364,6 +384,33 @@ def run_batch(args: argparse.Namespace, mode: str = "optimality",
             f"mode={mode!r} -- use a different --out/--tag instead of mixing modes "
             "in one file."
         )
+
+    # Guard against silently mixing seed schemes into one feasibility file
+    # (M21): before this change, --seeds meant "Gurobi Seed" with FP's own
+    # perturbation seed fixed at 42; now it means "FP perturbation seed"
+    # with Gurobi Seed fixed at 0. Both schemes can produce a row with the
+    # exact same `seed` integer that is actually a *different* run -- the
+    # (instance, method, seed) dedup key alone can't tell them apart, so an
+    # old-scheme row would be silently (and wrongly) treated as "already
+    # done" for a seed value the new scheme never actually ran.
+    # skipped_genint rows are exempt: that decision never depended on
+    # which seed scheme was active, so an old one doesn't actually conflict.
+    if mode == "feasibility":
+        old_scheme_rows = [
+            r for r in existing_rows
+            if r.get("reason") != "skipped_genint"
+            and (r.get("fp_seed") is None or r.get("gurobi_seed") != 0)
+        ]
+        if old_scheme_rows:
+            bad_seeds = sorted({r.get("seed") for r in old_scheme_rows})
+            raise SystemExit(
+                f"{jsonl_path} already has {len(old_scheme_rows)} row(s) from the "
+                f"pre-seed-redesign scheme (seeds={bad_seeds}; FP perturbation seed "
+                "fixed at 42, Gurobi Seed varying) -- the current scheme uses --seeds "
+                "as the FP perturbation seed with Gurobi Seed fixed at 0, which is a "
+                "different experiment for the same nominal seed value. Use a "
+                "different --out/--tag instead of mixing the two schemes in one file."
+            )
 
     done = _load_existing_keys(jsonl_path, retry_failed=args.retry_failed)
 

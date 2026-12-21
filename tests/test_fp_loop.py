@@ -3,7 +3,7 @@ import pytest
 import gurobipy as gp
 from gurobipy import GRB
 
-from structural_fp.fp_loop import feasibility_pump, FPResult
+from structural_fp.fp_loop import feasibility_pump, FPResult, _solve_status_kind
 from structural_fp.io import (
     make_simple_binary_milp,
     make_covering_milp,
@@ -522,6 +522,117 @@ class TestFeasibilityProjectionLPTimeLimit:
         monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", lambda m: "other")
         res2 = feasibility_pump(make_simple_binary_milp(), max_iter=20)
         assert res2.reason == "numerical"
+
+
+class TestPerturbationLPStatusClassification:
+    """Second-review-round item 4: the perturbed-objective re-solve (Step 4,
+    cycle-breaking) in feasibility mode had the same class of bug as the
+    Step 6/initial-LP branches above -- any non-optimal, non-time_limit
+    status (UNBOUNDED/NUMERIC/INTERRUPTED/...) was reported as
+    reason="lp_infeasible" regardless of whether it was actually proven
+    infeasible."""
+
+    def test_ambiguous_status_after_perturbation_not_misreported_as_lp_infeasible(self, monkeypatch):
+        import structural_fp.fp_loop as fp_loop_mod
+
+        real_set_pert = fp_loop_mod._set_perturbed_objective
+        real_status_kind = fp_loop_mod._solve_status_kind
+        armed = {"v": False}
+
+        def fake_set_pert(*a, **kw):
+            armed["v"] = True
+            return real_set_pert(*a, **kw)
+
+        def fake_status_kind(m):
+            if armed["v"]:
+                armed["v"] = False
+                return "other"
+            return real_status_kind(m)
+
+        monkeypatch.setattr(fp_loop_mod, "_set_perturbed_objective", fake_set_pert)
+        monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", fake_status_kind)
+
+        res = feasibility_pump(
+            make_random_covering_milp(n=16, m=8, seed=2), max_iter=200,
+            use_no_good_cuts=True, max_perturbations=10, perturb_scale=0.5, random_seed=0,
+        )
+        assert res.reason == "numerical"
+        assert res.reason != "lp_infeasible"
+
+    def test_genuine_infeasible_after_perturbation_still_reported_as_lp_infeasible(self, monkeypatch):
+        """The fix must not weaken the genuine-infeasibility case -- only
+        reclassify the ambiguous ones."""
+        import structural_fp.fp_loop as fp_loop_mod
+
+        real_set_pert = fp_loop_mod._set_perturbed_objective
+        real_status_kind = fp_loop_mod._solve_status_kind
+        armed = {"v": False}
+
+        def fake_set_pert(*a, **kw):
+            armed["v"] = True
+            return real_set_pert(*a, **kw)
+
+        def fake_status_kind(m):
+            if armed["v"]:
+                armed["v"] = False
+                return "infeasible"
+            return real_status_kind(m)
+
+        monkeypatch.setattr(fp_loop_mod, "_set_perturbed_objective", fake_set_pert)
+        monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", fake_status_kind)
+
+        res = feasibility_pump(
+            make_random_covering_milp(n=16, m=8, seed=2), max_iter=200,
+            use_no_good_cuts=True, max_perturbations=10, perturb_scale=0.5, random_seed=0,
+        )
+        assert res.reason == "lp_infeasible"
+
+
+class TestInfOrUnbdResolve:
+    """Second-review-round item 5: _solve_status_kind's INF_OR_UNBD re-solve
+    must (a) respect the overall time budget (recompute remaining time from
+    the model's own Runtime rather than reusing the stale pre-solve
+    TimeLimit) and (b) not recurse forever if Gurobi somehow still returns
+    INF_OR_UNBD after DualReductions=0."""
+
+    def test_remaining_time_limit_shrinks_by_first_solve_runtime(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        x = m.addVar(lb=0, ub=GRB.INFINITY)
+        y = m.addVar(lb=0, ub=GRB.INFINITY)
+        m.addConstr(x - y == 1)
+        m.addConstr(x - y == 2)  # contradictory -> classic INF_OR_UNBD trigger
+        m.setObjective(x, GRB.MAXIMIZE)
+        m.setParam("TimeLimit", 37.0)
+        m.optimize()
+        assert m.Status == GRB.INF_OR_UNBD
+        kind = _solve_status_kind(m)
+        assert kind == "infeasible"
+        assert m.Params.TimeLimit < 37.0  # shrunk by the first solve's own Runtime
+
+    def test_repeated_inf_or_unbd_does_not_recurse_forever(self):
+        class FakeParams:
+            TimeLimit = 100.0
+
+        class FakeModel:
+            def __init__(self):
+                self.Status = GRB.INF_OR_UNBD
+                self.Params = FakeParams()
+                self.Runtime = 1.0
+                self.optimize_calls = 0
+
+            def setParam(self, name, val):
+                if name == "TimeLimit":
+                    self.Params.TimeLimit = val
+
+            def optimize(self):
+                self.optimize_calls += 1
+                self.Status = GRB.INF_OR_UNBD  # pathological: never resolves
+
+        m = FakeModel()
+        kind = _solve_status_kind(m)
+        assert kind == "other"
+        assert m.optimize_calls == 1  # exactly one retry, not unbounded recursion
 
 
 # ---------------------------------------------------------------------------

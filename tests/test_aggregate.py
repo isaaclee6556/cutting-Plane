@@ -386,7 +386,7 @@ class TestRebuildFeasibilityWorkbook:
         rows = list(wb["Benchmark Results"].iter_rows(values_only=True))
         headers = rows[0]
         assert headers == (
-            "Instance", "Type", "Method", "Seed",
+            "Instance", "Type", "Method", "Seed", "FP_Seed", "Gurobi_Seed",
             "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
             "time_sec", "time_pump_sec", "time_face_probe_sec",
             "time_structure_detect_sec", "time_cut_insert_sec",

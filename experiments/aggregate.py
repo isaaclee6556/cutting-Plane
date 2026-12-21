@@ -440,7 +440,7 @@ def write_dicts_as_sheet(wb, sheet_name: str, rows: list[dict], columns: list[st
 
 RUNS_COLUMNS = [
     "instance", "type", "n_bin", "n_cont", "n_cons",
-    "method", "cut_mode", "probe_k", "seed",
+    "method", "cut_mode", "probe_k", "seed", "fp_seed", "gurobi_seed",
     "reason", "feasible", "proved_optimal", "best_obj", "bound", "gap",
     "first_feasible_iter", "first_feasible_time", "n_feasible_found", "n_incumbent_updates",
     "iterations", "perturbations", "cuts_added", "cuts_by_type",
@@ -489,15 +489,21 @@ PAIRED_STATS_COLUMNS = [
 # are appended after it, reusing the exact values feasibility_pump()
 # itself measured (no re-measurement in experiments code).
 FEASIBILITY_SHEET = "Benchmark Results"
+# fp_seed/gurobi_seed (M21): the two seeds actually applied inside
+# feasibility_pump() for this row (see methods.resolve_seeds()) -- kept
+# separate from "Seed" (the raw --seeds value that selected this job,
+# which dedup/resume still key on) rather than replacing it, so existing
+# tooling that reads the "Seed" column keeps working unchanged; FP_Seed
+# and Gurobi_Seed are the only two new columns this adds.
 FEASIBILITY_COLUMNS = [
-    "instance", "type", "method", "seed",
+    "instance", "type", "method", "seed", "fp_seed", "gurobi_seed",
     "iterations", "cuts_added", "perturbations", "reason", "time_fmt", "remark",
     "time_sec", "time_pump_sec", "time_face_probe_sec",
     "time_structure_detect_sec", "time_cut_insert_sec",
     "time_wall_sec", "partial",
 ]
 FEASIBILITY_HEADER_LABELS = [
-    "Instance", "Type", "Method", "Seed",
+    "Instance", "Type", "Method", "Seed", "FP_Seed", "Gurobi_Seed",
     "Iterations", "Cuts Added", "Perturbations", "Result", "Time", "Remark",
     "time_sec", "time_pump_sec", "time_face_probe_sec",
     "time_structure_detect_sec", "time_cut_insert_sec",

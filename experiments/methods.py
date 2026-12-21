@@ -11,6 +11,7 @@ experiments/run_matrix.py and anything else that runs the matrix never has
 to duplicate the mapping.
 """
 from __future__ import annotations
+from typing import Optional
 
 # "Plain+P2" (cut_mode="none", probe_k=2) was intentionally dropped from the
 # matrix (2026-11-18): probing with no cut mechanism at all only moves the
@@ -39,6 +40,32 @@ COMMON: dict = dict(
     max_perturbations=100,
     perturb_scale=1.5,
 )
+
+
+def resolve_seeds(mode: str, seed: int, use_gurobi_seed: bool = True) -> tuple[int, Optional[int]]:
+    """
+    Translate a job's (mode, --seeds value, use_gurobi_seed flag) into the
+    actual (fp_seed, gurobi_seed) pair feasibility_pump() receives --
+    called by both _run_matrix_worker.py (to build its kwargs) and
+    run_matrix.py (to record what a killed/errored job *would* have used,
+    since that job's own worker process never got to report it).
+
+    Feasibility mode (M21, seed redesign): the research goal is a fair,
+    paired comparison of all 9 methods averaged over FP's own perturbation
+    randomness, with Gurobi's LP-solver randomness held fixed so it can't
+    be a confound between methods or seeds -- --seeds now selects the FP
+    perturbation seed (random_seed) directly, identically across every
+    method for a given seed index; Gurobi's own Seed is always fixed at 0
+    regardless of use_gurobi_seed (ignored in this mode).
+
+    Optimality mode: unchanged from before M21 (explicitly out of scope
+    for this redesign) -- FP's perturbation seed stays fixed at 42;
+    Gurobi's Seed varies with --seeds only if use_gurobi_seed is True,
+    else None (leave Gurobi's own default Seed untouched).
+    """
+    if mode == "feasibility":
+        return seed, 0
+    return 42, (seed if use_gurobi_seed else None)
 
 
 def fp_kwargs(method_name: str, **overrides) -> dict:

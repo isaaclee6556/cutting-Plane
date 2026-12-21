@@ -248,7 +248,17 @@ def _solve_status_kind(m: gp.Model) -> str:
     INF_OR_UNBD is disambiguated by re-solving with DualReductions=0 (left at
     0 afterward -- slightly less presolve, but this model is only ever used
     for cheap LP/relaxation solves, and disambiguating is more important than
-    that marginal speed).
+    that marginal speed). Second-review-round item 5: the re-solve reuses
+    whatever m.Params.TimeLimit already was (Gurobi keeps a model's TimeLimit
+    across repeated optimize() calls), minus m.Runtime (the wall-clock time
+    the *first*, just-finished solve actually took) -- so the two solves
+    together still respect the original remaining time budget instead of
+    the retry getting a second full allowance. Recursion is capped at one
+    retry: on a continuous LP, turning dual reductions off removes the one
+    presolve ambiguity that can produce INF_OR_UNBD, so Gurobi should always
+    resolve to one of the other statuses next -- if it somehow doesn't,
+    "other" is returned instead of recursing again, to bound this function's
+    worst case to two solves regardless.
     """
     s = m.Status
     if s == GRB.OPTIMAL:
@@ -261,7 +271,10 @@ def _solve_status_kind(m: gp.Model) -> str:
         return "time_limit"
     if s == GRB.INF_OR_UNBD:
         m.setParam("DualReductions", 0)
+        m.setParam("TimeLimit", max(0.0, m.Params.TimeLimit - m.Runtime))
         m.optimize()
+        if m.Status == GRB.INF_OR_UNBD:
+            return "other"
         return _solve_status_kind(m)
     return "other"
 
@@ -1131,7 +1144,15 @@ def feasibility_pump(
                             bound = U  # region now empty -> U is exactly optimal, gap=0
                         return _finish("optimal" if U is not None else "infeasible", k + 1)
                     return _finish("numerical", k + 1)
-                return FPResult(False, None, k + 1, "lp_infeasible", history,
+                # Feasibility mode's own counterpart to the optimality-mode
+                # split just above, and to the Step 6/initial-LP fixes
+                # elsewhere in this function (post-ship review round 2,
+                # item 4): only a genuine INFEASIBLE status proves anything
+                # here -- "unbounded"/"other" means the solve was numerically
+                # ambiguous, not that infeasibility was established, so it
+                # must not be reported as "lp_infeasible" (read as a proof).
+                reason = "lp_infeasible" if kind == "infeasible" else "numerical"
+                return FPResult(False, None, k + 1, reason, history,
                                 total_cuts, n_perturbations, dict(cuts_by_type), fallback_cuts, face_probe_cuts,
                                 probe_vertex_cuts=probe_vertex_cuts, time_sec=_elapsed(),
                                 time_pump_sec=t_pump, time_face_probe_sec=t_face_probe,
