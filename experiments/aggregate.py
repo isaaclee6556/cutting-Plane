@@ -529,6 +529,10 @@ def _feasibility_remark(row: dict) -> str:
         text = "reached max iterations, unresolved"
     elif reason == "lp_infeasible":
         text = "LP relaxation itself is infeasible"
+    elif reason == "unbounded_relaxation":
+        text = "LP relaxation is unbounded -- not a feasibility proof either way"
+    elif reason == "numerical":
+        text = "solver status was ambiguous (NUMERIC/INTERRUPTED/SUBOPTIMAL/...) -- not resolved"
     elif reason == "time_limit":
         text = "stopped due to time limit"
     elif reason == "skipped_genint":

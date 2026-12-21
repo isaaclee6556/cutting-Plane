@@ -47,6 +47,21 @@ EMPTY_ROW = dict(
     partial=False,
 )
 
+# Post-ship review item 4: this is a MINIMUM disk-write interval, not a
+# guaranteed MAXIMUM data-loss bound. It only limits write frequency when
+# checkpoint_fn is actually *called* often; it cannot shorten a single
+# call site's own gap between checkpoints -- e.g. the batch loop that
+# idx.insert()s every confirmed face-probe corner only calls checkpoint_fn
+# once per corner, so if one insert() call itself runs long (observed up
+# to ~150s+ on this project's largest instances), that whole duration can
+# be lost on an external kill, far more than 2s. The real worst-case bound
+# is the duration of the single longest uninterruptible operation between
+# two checkpoint call sites (an idx.insert(), a cuts_from_index()+
+# dominance_prune() pass, or one TimeLimit-capped Gurobi optimize() call),
+# not this constant -- deliberately not forcing finer-grained interruption
+# of those calls themselves, since that would need restructuring code this
+# fix is explicitly not meant to touch, for a loss window that in practice
+# is already rare and bounded by the instance's own size.
 CHECKPOINT_MIN_INTERVAL_SEC = 2.0
 
 

@@ -139,6 +139,16 @@ def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[P
             pass
         finally:
             checkpoint_path.unlink(missing_ok=True)  # best-effort cleanup
+    # Post-ship review item 5: a recovered optimality-mode checkpoint can
+    # carry a real best_obj/n_feasible_found from an incumbent found before
+    # the kill -- feasible=False (the hardcoded default above) would then
+    # contradict its own best_obj, understating what the run actually
+    # accomplished. Mirrors how a *normal* completion derives `feasible`
+    # (_finish(): `U is not None`). Feasibility mode has no such case: it
+    # returns immediately the moment a point is confirmed feasible, so a
+    # row that needed recovery at all can never have actually found one.
+    if mode == "optimality" and base.get("best_obj") is not None:
+        base["feasible"] = True
     return base
 
 
@@ -149,6 +159,14 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
            str(time_limit), "1" if use_gseed else "0", mode]
     if checkpoint_path is not None:
         cmd.append(str(checkpoint_path))
+        # Post-ship review item 5: delete any stale leftover *here*, before
+        # the subprocess even starts, rather than relying solely on the
+        # worker's own startup cleanup -- if this attempt's worker process
+        # gets killed before it reaches that line itself (e.g. OS-level
+        # resource exhaustion within the first few ms), a previous attempt's
+        # checkpoint would otherwise still be sitting at this exact path and
+        # get misread as belonging to *this* attempt.
+        checkpoint_path.unlink(missing_ok=True)
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -166,7 +184,20 @@ def run_one(instance_path: Path, method: str, seed: int, time_limit: float, use_
                            error_note=(note[-1] if note else f"exit {proc.returncode}")[:300])
         row["time_wall_sec"] = time_wall_sec
         return row
-    row = json.loads(proc.stdout.strip().splitlines()[-1])
+    try:
+        row = json.loads(proc.stdout.strip().splitlines()[-1])
+    except json.JSONDecodeError:
+        # Post-ship review item 5: returncode==0 with non-empty stdout that
+        # still isn't valid JSON on its last line is not something that
+        # should have happened (the worker's only stdout write is
+        # print(json.dumps(out))) -- but an uncaught exception here would
+        # crash this job's whole ThreadPoolExecutor task, losing a result
+        # that could otherwise still carry a usable checkpoint. Treat it
+        # the same as any other worker-side failure instead.
+        row = _killed_row("error", mode, method, checkpoint_path,
+                           error_note=proc.stdout.strip().splitlines()[-1][:300])
+        row["time_wall_sec"] = time_wall_sec
+        return row
     row.setdefault("partial", False)
     row["time_wall_sec"] = time_wall_sec
     return row

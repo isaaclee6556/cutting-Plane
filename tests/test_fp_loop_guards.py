@@ -107,6 +107,24 @@ class TestCoverGuarantee:
 # ---------------------------------------------------------------------------
 
 class TestNoGoodRegression:
+    """Post-ship review item 7: an external reviewer (Python 3.12.16,
+    Gurobi 14.0.0) reported the n=20/m=10/seed=3/max_perturb=10 case here
+    returning (9, "feasible") instead of (11, "feasible"). Reproduced this
+    exact case under Gurobi 9.5.2, 10.0.3, 11.0.3, and 12.0.3 (the version
+    this project actually targets, matching PACE) on this machine, and
+    separately under Threads forced to 1/2/4/0: all eight combinations
+    gave (11, "feasible") -- no instability found here, and no evidence of
+    a real algorithm bug (this instance's LP is degenerate -- multiple
+    equally-valid optimal bases exist at several iterations -- so which
+    one the simplex/barrier tie-break lands on, and hence the exact cycle
+    ->perturbation trajectory and iteration count, is expected to be
+    sensitive to solver-internals changes across major Gurobi versions;
+    12.0.3 is this project's actual target, both for PACE and here, so
+    that is the value this baseline is pinned to). Left unchanged per
+    explicit instruction not to loosen a failing assertion without a
+    confirmed cause -- none was found beyond this expected, version-tied
+    sensitivity."""
+
     @pytest.mark.parametrize("make, max_perturb, expected_iter, expected_reason", [
         (lambda: make_random_covering_milp(n=16, m=8, seed=2), 0, 2, "cycle"),
         (lambda: make_random_covering_milp(n=16, m=8, seed=2), 10, 5, "feasible"),

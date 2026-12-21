@@ -397,3 +397,225 @@ class TestFinerGrainedTimeLimit:
         )
         assert res.reason == "time_limit"
         assert len(res.history) == res.iterations
+
+
+# ---------------------------------------------------------------------------
+# M19 (post-ship review): feasibility mode's normal per-iteration projection
+# LP (Step 6's "else" branch, mode != "optimality") was missing
+# _apply_time_limit() before its own relax.optimize() call -- every other
+# optimize() call site on `relax` applies the shrinking remaining-time
+# TimeLimit, but this one reused whatever TimeLimit Gurobi was last told
+# (close to the *original* full time_limit, set once before the loop even
+# starts), silently reverting to a stale, far-too-generous budget on every
+# ordinary (non-cycle) iteration. This is a plausible, mode-independent
+# explanation for why even "Plain" (no face-probe, no structural cuts --
+# cut_mode="none", probe_k=0, which never touches any of the M19 face-probe/
+# detect/insert checks added earlier) hit the external subprocess kill on
+# bab3/scpm1 in the PACE run: Plain's *only* per-iteration relax solve is
+# exactly this branch.
+# ---------------------------------------------------------------------------
+
+class TestFeasibilityProjectionLPTimeLimit:
+    def test_apply_time_limit_called_on_every_relax_optimize_in_plain_feasibility(self, monkeypatch):
+        """Reproduces the missing call: without the fix, _apply_time_limit
+        is invoked once (the initial solve) while relax.optimize() is
+        invoked on every iteration -- the counts diverge. With the fix,
+        every optimize() call on feasibility_pump's own `relax` object is
+        immediately preceded by exactly one _apply_time_limit() call on
+        that same object, so the per-object counts must match 1:1.
+        (Patches gp.Model.optimize/_apply_time_limit at the class/module
+        level -- gurobipy.Model's custom __setattr__ routes unknown
+        instance-attribute assignment through its C attribute system, so
+        per-instance monkeypatching of a bound method isn't possible here.)
+        """
+        import gurobipy as gp_mod
+        import structural_fp.fp_loop as fp_loop_mod
+
+        model = make_fractional_cycle_milp()
+        relax_id_holder = {}
+        real_relax_method = gp_mod.Model.relax
+
+        def spying_relax(self, *a, **kw):
+            r = real_relax_method(self, *a, **kw)
+            # feasibility_pump's own `relax` is created first, before the
+            # checker's internal (separate) one -- only record the first.
+            if self is model:
+                relax_id_holder.setdefault("id", id(r))
+            return r
+        monkeypatch.setattr(gp_mod.Model, "relax", spying_relax)
+
+        apply_calls = {"relax": 0}
+        real_apply = fp_loop_mod._apply_time_limit
+
+        def spy_apply(m, time_limit, elapsed):
+            if id(m) == relax_id_holder.get("id"):
+                apply_calls["relax"] += 1
+            return real_apply(m, time_limit, elapsed)
+        monkeypatch.setattr(fp_loop_mod, "_apply_time_limit", spy_apply)
+
+        optimize_calls = {"relax": 0}
+        real_optimize = gp_mod.Model.optimize
+
+        def spy_optimize(self, *a, **kw):
+            if id(self) == relax_id_holder.get("id"):
+                optimize_calls["relax"] += 1
+            return real_optimize(self, *a, **kw)
+        monkeypatch.setattr(gp_mod.Model, "optimize", spy_optimize)
+
+        res = feasibility_pump(model, max_iter=20, time_limit=100.0)
+        assert res.reason == "cycle"  # this instance cycles by construction
+        assert optimize_calls["relax"] >= 2  # at least 2 non-cycle iterations happened
+        assert apply_calls["relax"] == optimize_calls["relax"]
+
+    def test_mid_run_time_limit_status_not_misreported_as_lp_infeasible(self, monkeypatch):
+        """Item 2: a LP solve whose status is genuinely TIME_LIMIT must be
+        reported as reason="time_limit", never as reason="lp_infeasible" --
+        the latter asserts a proof that was never actually established.
+        Forces the *second* call to _solve_status_kind specifically on
+        feasibility_pump's own `relax` object (identified by object
+        identity, to not accidentally catch _FeasChecker's unrelated
+        internal lp, which also calls _solve_status_kind on every
+        checker.is_feasible()) to report TIME_LIMIT, deterministically,
+        without racing real wall-clock timing."""
+        import gurobipy as gp_mod
+        import structural_fp.fp_loop as fp_loop_mod
+
+        model = make_fractional_cycle_milp()
+        relax_id_holder = {}
+        real_relax_method = gp_mod.Model.relax
+
+        def spying_relax(self, *a, **kw):
+            r = real_relax_method(self, *a, **kw)
+            if self is model:
+                relax_id_holder.setdefault("id", id(r))
+            return r
+        monkeypatch.setattr(gp_mod.Model, "relax", spying_relax)
+
+        real_kind = fp_loop_mod._solve_status_kind
+        state = {"n": 0}
+
+        def fake_kind(m):
+            if id(m) == relax_id_holder.get("id"):
+                state["n"] += 1
+                if state["n"] == 2:  # kind0 is call 1; this is Step 6's kind3
+                    return "time_limit"
+            return real_kind(m)
+        monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", fake_kind)
+
+        res = feasibility_pump(model, max_iter=20, time_limit=100.0)
+        assert res.reason == "time_limit"
+        assert res.reason != "lp_infeasible"
+
+    def test_initial_solve_unbounded_or_numerical_not_misreported_as_lp_infeasible(self, monkeypatch):
+        """Same class of bug, on the very first (pre-loop) relax solve in
+        feasibility mode: an UNBOUNDED or otherwise-ambiguous status must
+        not be reported as "lp_infeasible" either -- unlike optimality
+        mode, feasibility mode's initial-solve branch funneled every
+        non-optimal, non-time_limit kind0 into "lp_infeasible" regardless
+        of which status it actually was."""
+        import structural_fp.fp_loop as fp_loop_mod
+
+        monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", lambda m: "unbounded")
+        res = feasibility_pump(make_simple_binary_milp(), max_iter=20)
+        assert res.reason == "unbounded_relaxation"
+
+        monkeypatch.setattr(fp_loop_mod, "_solve_status_kind", lambda m: "other")
+        res2 = feasibility_pump(make_simple_binary_milp(), max_iter=20)
+        assert res2.reason == "numerical"
+
+
+# ---------------------------------------------------------------------------
+# M19 (post-ship review item 3): checkpoint cut-count invariant
+# ---------------------------------------------------------------------------
+
+class TestCheckpointCutCountInvariant:
+    """cuts_added (total_cuts) must equal sum(cuts_by_type.values()) in
+    *every* checkpoint snapshot, not just in the final FPResult -- the
+    structural cut-insertion loop used to checkpoint before updating
+    total_cuts for the cut about to be processed, while cuts_by_type for
+    the *previous* cut in the same loop was already updated, so a
+    snapshot taken mid-loop could see cuts_by_type's sum one ahead of
+    total_cuts. Reproduces the exact kind of model the external review
+    used (6 binary vars, sum(x)=3.5 -- infeasible, so it cycles and churns
+    through many structural-cut iterations) and asserts the invariant on
+    every single checkpoint, not just the final result."""
+
+    def test_invariant_holds_on_every_checkpoint_snapshot(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        xs = [m.addVar(vtype=GRB.BINARY, name=f"x{i}") for i in range(6)]
+        m.addConstr(gp.quicksum(xs) == 3.5)
+        m.setObjective(0)
+        m.update()
+
+        snapshots = []
+        feasibility_pump(
+            m, use_structural_cuts=True, max_iter=100, random_seed=42,
+            max_perturbations=100, checkpoint_fn=snapshots.append,
+        )
+        assert snapshots  # must have actually exercised the checkpoint path
+        bad = [s for s in snapshots if s["cuts_added"] != sum(s["cuts_by_type"].values())]
+        assert not bad, f"invariant violated in {len(bad)}/{len(snapshots)} snapshots: {bad[:3]}"
+
+    def test_invariant_also_holds_for_face_probe_and_nogood_cuts(self):
+        m = gp.Model()
+        m.setParam("OutputFlag", 0)
+        xs = [m.addVar(vtype=GRB.BINARY, name=f"x{i}") for i in range(8)]
+        m.addConstr(gp.quicksum(xs) == 3.5)
+        m.setObjective(0)
+        m.update()
+
+        snapshots = []
+        feasibility_pump(
+            m, use_structural_cuts=True, use_face_probe=True, face_k=3,
+            max_iter=100, random_seed=1, max_perturbations=50,
+            checkpoint_fn=snapshots.append,
+        )
+        assert snapshots
+        bad = [s for s in snapshots if s["cuts_added"] != sum(s["cuts_by_type"].values())]
+        assert not bad, f"invariant violated in {len(bad)}/{len(snapshots)} snapshots: {bad[:3]}"
+
+
+class TestCheckpointInProgressTiming:
+    """Post-ship review item 4: a mid-face-probe checkpoint's
+    time_face_probe_sec used to stay frozen at whatever it was before the
+    *current* face-probe call started (the real `t_face_probe +=` only
+    happens once, after the whole per-combo loop finishes) even as real
+    time kept passing corner by corner -- only time_sec (always live)
+    reflected the in-progress work. Injects a real, measurable delay per
+    checker call so consecutive mid-loop snapshots must show increasing
+    time_face_probe_sec if (and only if) the in-progress adjustment is
+    applied."""
+
+    def test_time_face_probe_sec_increases_across_corners_within_one_probe_call(self, monkeypatch):
+        import time as time_mod
+        from structural_fp.fp_loop import _FeasChecker
+
+        real_is_feasible = _FeasChecker.is_feasible
+
+        def slow_is_feasible(self, z_dict):
+            time_mod.sleep(0.03)
+            return real_is_feasible(self, z_dict)
+        monkeypatch.setattr(_FeasChecker, "is_feasible", slow_is_feasible)
+
+        snapshots = []
+        feasibility_pump(
+            make_random_covering_milp(n=20, m=12, seed=3),
+            use_structural_cuts=True, use_face_probe=True, face_k=3,
+            max_iter=5, random_seed=0, checkpoint_fn=snapshots.append,
+        )
+        # Group snapshots by `iterations` (k+1) -- the top-of-loop checkpoint
+        # contributes exactly one per k, while the face-probe per-combo loop
+        # contributes one per corner actually checked, all at the same
+        # `iterations` value -- so the largest group is the face-probe one.
+        from collections import Counter
+        counts = Counter(s["iterations"] for s in snapshots)
+        probe_iter, n = counts.most_common(1)[0]
+        assert n >= 3, f"test needs face_k=3 to actually probe multiple corners, got {counts}"
+        same_iter = [s for s in snapshots if s["iterations"] == probe_iter]
+        values = [s["time_face_probe_sec"] for s in same_iter]
+        assert values == sorted(values), (
+            "time_face_probe_sec must not stay flat across corners within the same "
+            f"face-probe call: {values}"
+        )
+        assert values[-1] - values[0] > 0.02  # real sleep-induced delay must show up

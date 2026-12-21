@@ -293,3 +293,67 @@ class TestBuildParserTimeLimitAndGrace:
         assert args.subprocess_grace_sec == 60.0
         args2 = build_parser().parse_args(["--subprocess-grace-sec", "120"])
         assert args2.subprocess_grace_sec == 120.0
+
+
+class TestKilledRowFeasibleConsistency:
+    """Post-ship review item 5: a recovered optimality-mode checkpoint with
+    a real best_obj must not also report feasible=False -- that would
+    contradict the checkpoint's own recovered best_obj. Feasibility mode
+    never has this inconsistency (it returns immediately on confirming a
+    feasible point, so a row that needed recovery can never have found one)."""
+
+    def test_optimality_recovers_feasible_true_when_best_obj_present(self, tmp_path):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({
+            "iterations": 4, "cuts_added": 1, "cuts_by_type": {"VertexCut": 1},
+            "best_obj": 7.0, "bound": 3.0, "n_feasible_found": 2,
+            "n_incumbent_updates": 1,
+        }))
+        row = _killed_row("timeout", "optimality", "Plain", cp_path)
+        assert row["best_obj"] == 7.0
+        assert row["feasible"] is True
+
+    def test_optimality_stays_infeasible_when_no_incumbent_recovered(self, tmp_path):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({"iterations": 1, "best_obj": None}))
+        row = _killed_row("timeout", "optimality", "Plain", cp_path)
+        assert row["feasible"] is False
+
+    def test_feasibility_mode_always_stays_infeasible_regardless_of_checkpoint(self, tmp_path):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({"iterations": 4, "cuts_added": 2}))
+        row = _killed_row("timeout", "feasibility", "Plain", cp_path)
+        assert row["feasible"] is False
+
+
+class TestRunOneStaleCheckpointAndMalformedStdout:
+    """Post-ship review item 5: two more external-timeout/checkpoint edge
+    cases worth hardening against."""
+
+    def test_stale_checkpoint_deleted_before_subprocess_launch(self, tmp_path, monkeypatch):
+        cp_path = tmp_path / "cp.json"
+        cp_path.write_text(json.dumps({"iterations": 999}))  # stale leftover
+
+        captured = {}
+        def fake_run(cmd, **kwargs):
+            # The stale file must already be gone by the time the
+            # subprocess would be launched -- otherwise a worker that dies
+            # before reaching its own startup cleanup would leave this
+            # old attempt's data to be misread as the new attempt's.
+            captured["existed_at_launch"] = cp_path.exists()
+            raise subprocess.TimeoutExpired(cmd="x", timeout=kwargs.get("timeout", 1))
+        monkeypatch.setattr(run_matrix.subprocess, "run", fake_run)
+
+        run_one(Path("dummy.mps"), "Plain", 0, 10.0, False, "optimality", cp_path)
+        assert captured["existed_at_launch"] is False
+
+    def test_malformed_stdout_does_not_crash_and_reports_error(self, monkeypatch):
+        class FakeProc:
+            returncode = 0
+            stdout = "not valid json\n"
+            stderr = ""
+        monkeypatch.setattr(run_matrix.subprocess, "run", lambda *a, **k: FakeProc())
+        row = run_one(Path("dummy.mps"), "Plain", 0, 10.0, False, "optimality")
+        assert row["reason"] == "error"
+        assert row["time_wall_sec"] is not None
+        assert "error_note" in row
