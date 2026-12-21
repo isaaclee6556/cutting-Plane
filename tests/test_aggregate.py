@@ -366,6 +366,122 @@ class TestFeasibilityRemarkAndDuration:
         assert "checkpoint" not in _feasibility_remark(row)
 
 
+class TestFeasibilityRemarkCutTypes:
+    """Post-ship review round 3, item 1: the Feasibility Excel's Remark
+    column used to drop cuts_by_type/face_probe_cuts/probe_vertex_cuts/
+    fallback_cuts entirely -- an outright omission from the M13 rewrite
+    of the pre-M13 test_minlplib_perturb.py's own fmt_cuts() wording, not
+    an intentional change. Restores the same "cut types: X=n, Y=m
+    [face_probe=k]" wording, generalized to read whatever keys
+    cuts_by_type actually has (new cut types need no new code here) and
+    extended with probe_vertex_cuts/fallback_cuts alongside face_probe_cuts."""
+
+    def test_single_cut_type(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0, "cuts_by_type": {"VertexCut": 24}}
+        assert _feasibility_remark(row) == "cut types: Vertex=24"
+
+    def test_multiple_cut_types_sorted_alphabetically(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 3,
+               "cuts_by_type": {"EdgeCut": 47, "SquareCut": 4, "StarCut": 26, "VertexCut": 47}}
+        remark = _feasibility_remark(row)
+        assert remark == "cycle occurred, avoided via perturbation; cut types: Edge=47, Square=4, Star=26, Vertex=47"
+
+    def test_face_probe_cuts_appended_in_brackets(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0,
+               "cuts_by_type": {"CubeCut": 26, "EdgeCut": 4, "SquareCut": 2, "StarCut": 24},
+               "face_probe_cuts": 12}
+        assert _feasibility_remark(row) == "cut types: Cube=26, Edge=4, Square=2, Star=24 [face_probe=12]"
+
+    def test_face_probe_and_fallback_cuts_both_appended(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0,
+               "cuts_by_type": {"CubeCut": 12, "EdgeCut": 5, "VertexCut": 8},
+               "face_probe_cuts": 7, "fallback_cuts": 2}
+        assert _feasibility_remark(row) == "cut types: Cube=12, Edge=5, Vertex=8 [face_probe=7, fallback=2]"
+
+    def test_probe_vertex_cuts_appended(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0,
+               "cuts_by_type": {"VertexCut": 105}, "probe_vertex_cuts": 84}
+        assert _feasibility_remark(row) == "cut types: Vertex=105 [probe_vertex=84]"
+
+    def test_zero_valued_extra_stats_not_mentioned(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0,
+               "cuts_by_type": {"VertexCut": 3},
+               "face_probe_cuts": 0, "probe_vertex_cuts": 0, "fallback_cuts": 0}
+        assert _feasibility_remark(row) == "cut types: Vertex=3"
+
+    def test_no_cuts_adds_nothing_plain_method(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0, "cuts_by_type": {}}
+        assert _feasibility_remark(row) == ""
+
+    def test_missing_checkpoint_stats_never_fabricated(self):
+        """A killed row with no checkpoint to recover from has
+        cuts_by_type=None -- must not be rendered as "cut types: none" or
+        any other fabricated placeholder."""
+        from aggregate import _feasibility_remark
+        row = {"reason": "timeout", "perturbations": None, "cuts_by_type": None}
+        remark = _feasibility_remark(row)
+        assert "cut types" not in remark
+        assert "none" not in remark.lower()
+
+    def test_cut_types_present_for_time_limit_reason(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "time_limit", "perturbations": 0, "cuts_by_type": {"VertexCut": 42}}
+        remark = _feasibility_remark(row)
+        assert "stopped due to time limit" in remark
+        assert "cut types: Vertex=42" in remark
+
+    def test_cut_types_present_for_cycle_reason(self):
+        from aggregate import _feasibility_remark
+        row = {"reason": "cycle", "perturbations": 0, "cuts_by_type": {"VertexCut": 10}}
+        remark = _feasibility_remark(row)
+        assert "cycle occurred and unresolved" in remark
+        assert "cut types: Vertex=10" in remark
+
+    def test_cut_types_present_alongside_partial_checkpoint_note(self):
+        """External kill + checkpoint recovery: both the partial note and
+        the recovered cut stats must survive together."""
+        from aggregate import _feasibility_remark
+        row = {"reason": "timeout", "perturbations": 1, "partial": True,
+               "cuts_by_type": {"EdgeCut": 3}}
+        remark = _feasibility_remark(row)
+        assert "stats recovered from checkpoint" in remark
+        assert "cut types: Edge=3" in remark
+
+    def test_skipped_genint_remark_includes_actual_count_when_available(self):
+        """Post-ship review round 3, item 5: the old run_all_benchmarks.py/
+        log_skipped() wording named the actual count ("3 general integer
+        variable(s) (not 0/1)"); the M13 rewrite's generic text dropped it.
+        _run_matrix_worker.py now puts the count in error_note."""
+        from aggregate import _feasibility_remark
+        row = {"reason": "skipped_genint", "perturbations": 0,
+               "error_note": "3 general integer variable(s) (not 0/1)"}
+        remark = _feasibility_remark(row)
+        assert remark == "3 general integer variable(s) (not 0/1) -- cut mode not run, plain only"
+
+    def test_skipped_genint_remark_falls_back_without_count(self):
+        """A row written before this field existed must still get a
+        sensible remark, not a crash or a fabricated count."""
+        from aggregate import _feasibility_remark
+        row = {"reason": "skipped_genint", "perturbations": 0}
+        assert "general integer" in _feasibility_remark(row)
+        assert "cut mode not run" in _feasibility_remark(row)
+
+    def test_new_cut_type_reflected_automatically(self):
+        """No hardcoded cut-type list -- any key cuts_by_type happens to
+        carry shows up, so a future new cut class needs no change here."""
+        from aggregate import _feasibility_remark
+        row = {"reason": "feasible", "perturbations": 0,
+               "cuts_by_type": {"HypotheticalFutureCut": 5}}
+        assert _feasibility_remark(row) == "cut types: HypotheticalFuture=5"
+
+
 class TestRebuildFeasibilityWorkbook:
     def test_single_sheet_with_old_style_columns_plus_timing(self, tmp_path):
         openpyxl = pytest.importorskip("openpyxl")

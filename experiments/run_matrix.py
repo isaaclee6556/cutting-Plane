@@ -125,7 +125,7 @@ def _killed_row(reason: str, mode: str, method: str, checkpoint_path: Optional[P
                 time_sec=None,
                 time_pump_sec=None, time_face_probe_sec=None,
                 time_structure_detect_sec=None, time_cut_insert_sec=None, time_bound_sec=None,
-                type=None, n_bin=None, n_cont=None, n_cons=None, mode=mode,
+                type=None, n_bin=None, n_cont=None, n_cons=None, n_genint=None, mode=mode,
                 cut_mode=METHODS[method]["cut_mode"], probe_k=METHODS[method]["probe_k"],
                 timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
                 partial=False, fp_seed=fp_seed, gurobi_seed=gurobi_seed)

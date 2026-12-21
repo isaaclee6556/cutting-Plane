@@ -439,7 +439,7 @@ def write_dicts_as_sheet(wb, sheet_name: str, rows: list[dict], columns: list[st
 
 
 RUNS_COLUMNS = [
-    "instance", "type", "n_bin", "n_cont", "n_cons",
+    "instance", "type", "n_bin", "n_cont", "n_cons", "n_genint",
     "method", "cut_mode", "probe_k", "seed", "fp_seed", "gurobi_seed",
     "reason", "feasible", "proved_optimal", "best_obj", "bound", "gap",
     "first_feasible_iter", "first_feasible_time", "n_feasible_found", "n_incumbent_updates",
@@ -518,6 +518,46 @@ def _format_duration(seconds) -> str:
     return f"{int(minutes)}m {secs:.2f}s"
 
 
+def _fmt_cut_types(row: dict) -> str:
+    """
+    "cut types: Edge=47, Square=4, Star=26, Vertex=47 [face_probe=12,
+    fallback=3]" -- same wording and shape test_minlplib_perturb.py's own
+    fmt_cuts() used (post-ship review round 3, item 1: this had no
+    equivalent at all in aggregate.py's Feasibility sheet, an outright
+    omission from the M13 rewrite, not an intentional drop).
+
+    Reads row["cuts_by_type"] as-is (whatever keys feasibility_pump()
+    happens to report -- cuts.py's cut classes, by name with the "Cut"
+    suffix stripped), so a future new cut type needs no change here.
+    Returns "" -- nothing to add -- for both a legitimately cut-free run
+    (cuts_by_type == {}, e.g. Plain) and a run whose stats are genuinely
+    unknown (cuts_by_type is None, e.g. a killed row with no checkpoint to
+    recover from) -- those two must never be conflated into a fabricated
+    "none" placeholder for the latter.
+
+    face_probe_cuts/probe_vertex_cuts/fallback_cuts are each already a
+    subset of cuts_by_type's own totals (not added on top of it), listed
+    in brackets only when > 0 -- mirrors fmt_cuts()'s own face_probe
+    bracket, extended with the other two per this round's request.
+    """
+    cuts_by_type = row.get("cuts_by_type")
+    if not cuts_by_type:
+        return ""
+    parts = ", ".join(
+        f"{name.replace('Cut', '')}={n}" for name, n in sorted(cuts_by_type.items())
+    )
+    if not parts:
+        return ""
+    extra = [
+        f"{label}={row[key]}"
+        for key, label in (("face_probe_cuts", "face_probe"),
+                            ("probe_vertex_cuts", "probe_vertex"),
+                            ("fallback_cuts", "fallback"))
+        if row.get(key)
+    ]
+    return f"cut types: {parts}" + (f" [{', '.join(extra)}]" if extra else "")
+
+
 def _feasibility_remark(row: dict) -> str:
     """Same wording results_logger.py used (translated to English -- every
     experiment artifact that gets shared, via git or PACE, stays English),
@@ -542,7 +582,13 @@ def _feasibility_remark(row: dict) -> str:
     elif reason == "time_limit":
         text = "stopped due to time limit"
     elif reason == "skipped_genint":
-        text = "contains general integer variables -- cut mode not run"
+        # error_note carries the actual count (e.g. "3 general integer
+        # variable(s) (not 0/1)") -- matches run_all_benchmarks.py/
+        # log_skipped()'s old wording. Falls back to the generic phrasing
+        # for any row written before this field existed.
+        count_note = row.get("error_note")
+        text = (f"{count_note} -- cut mode not run, plain only" if count_note
+                else "contains general integer variables -- cut mode not run")
     elif reason == "timeout":
         text = "killed by external subprocess watchdog (exceeded time limit + grace period)"
     elif reason == "error":
@@ -551,8 +597,11 @@ def _feasibility_remark(row: dict) -> str:
         text = ""
     if row.get("partial"):
         text = "; ".join(s for s in (text, "stats recovered from checkpoint, run did not finish normally") if s)
-    note = row.get("error_note")
-    return "; ".join(s for s in (text, note) if s)
+    cut_str = _fmt_cut_types(row)
+    # error_note is already folded into `text` for skipped_genint above --
+    # appending it again here would duplicate the count.
+    note = row.get("error_note") if reason != "skipped_genint" else None
+    return "; ".join(s for s in (text, cut_str, note) if s)
 
 
 def _read_config_time_limit(wb) -> float | None:

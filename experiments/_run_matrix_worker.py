@@ -79,6 +79,26 @@ def _n_general_int(model: gp.Model) -> int:
                if v.VType == GRB.INTEGER and not (v.LB >= 0 and v.UB <= 1))
 
 
+def _n_binary_equivalent(model: gp.Model) -> int:
+    """
+    Count of variables this project treats as binary -- matches
+    fp_loop._require_binary()'s own acceptance test exactly: VType==
+    BINARY, or VType==INTEGER with bounds inside [0, 1]. model.NumBinVars
+    alone undercounts this (post-ship review round 3, item 4): MPS files
+    commonly declare a 0/1 column without an explicit BV bound record,
+    which Gurobi's reader keeps typed INTEGER rather than promoting to
+    BINARY -- confirmed directly on this project's own PACE Pilot 02
+    instances (p0201/10teams/s100/bab3/scpm1): every one of them has
+    NumBinVars==0 despite every discrete variable actually being 0/1
+    (VType='I', LB=0.0, UB=1.0). The FP algorithm itself was never
+    affected (_integer_var_names()/_require_binary() already use this
+    same VType-or-bounds test, not NumBinVars) -- only n_bin, a reporting
+    field, was wrong.
+    """
+    return sum(1 for v in model.getVars()
+               if v.VType == GRB.BINARY or (v.VType == GRB.INTEGER and v.LB >= 0 and v.UB <= 1))
+
+
 def _make_checkpoint_writer(checkpoint_path: Optional[str]):
     """
     Returns a throttled, atomic-write callback for feasibility_pump()'s
@@ -124,12 +144,15 @@ def run_job(instance_path: str, method_name: str, seed: int,
     model.setParam("OutputFlag", 0)
     model.setParam("Threads", 1)  # fair, reproducible per-run timing
 
-    n_bin = model.NumBinVars
-    # Gurobi's NumIntVars counts *all* integer-typed vars, binaries included
-    # (confirmed empirically: a pure-binary instance has NumIntVars ==
-    # NumBinVars, not 0) -- so continuous count is NumVars - NumIntVars, not
-    # NumVars - NumBinVars - NumIntVars (that double-subtracts binaries and
-    # can go negative).
+    # n_bin (post-ship review round 3, item 4): model.NumBinVars alone
+    # undercounts this -- see _n_binary_equivalent()'s own docstring for
+    # why (MPS 0/1 columns without an explicit BV marker read back as
+    # INTEGER, not BINARY; this project treats both the same way).
+    n_bin = _n_binary_equivalent(model)
+    # Gurobi's NumIntVars counts *all* integer-typed vars, including ones
+    # VType==BINARY (confirmed empirically) -- so continuous count is
+    # NumVars - NumIntVars, not NumVars - NumBinVars - NumIntVars (that
+    # double-subtracts binaries and can go negative).
     n_cont = model.NumVars - model.NumIntVars
     n_cons = model.NumConstrs
     inst_type = "IP" if n_cont == 0 else "MIP"
@@ -140,7 +163,7 @@ def run_job(instance_path: str, method_name: str, seed: int,
     fp_seed, gurobi_seed = resolve_seeds(mode, seed, use_gurobi_seed)
 
     meta = dict(
-        type=inst_type, n_bin=n_bin, n_cont=n_cont, n_cons=n_cons,
+        type=inst_type, n_bin=n_bin, n_cont=n_cont, n_cons=n_cons, n_genint=n_genint,
         cut_mode=cut_mode, probe_k=probe_k, mode=mode,
         timestamp=datetime.datetime.now().isoformat(timespec="seconds"),
     )
@@ -149,9 +172,14 @@ def run_job(instance_path: str, method_name: str, seed: int,
     # (feasibility_pump's own binary guard would raise); only cut_mode=
     # "none" with no probing (i.e. "Plain") is safe there, and that
     # restriction stays regardless of method (matches run_all_benchmarks.py's
-    # existing skipped_genint policy).
+    # existing skipped_genint policy). error_note carries the actual count,
+    # matching run_all_benchmarks.py/log_skipped()'s old wording -- lost
+    # entirely in the M13 rewrite's generic "contains general integer
+    # variables" text (post-ship review round 3, item 5).
     if n_genint > 0 and not (cut_mode == "none" and probe_k == 0):
-        row = dict(EMPTY_ROW, reason="skipped_genint", fp_seed=fp_seed, gurobi_seed=gurobi_seed)
+        note = f"{n_genint} general integer variable(s) (not 0/1)"
+        row = dict(EMPTY_ROW, reason="skipped_genint", fp_seed=fp_seed, gurobi_seed=gurobi_seed,
+                   error_note=note)
         return dict(meta, **row)
 
     checkpoint_fn = _make_checkpoint_writer(checkpoint_path)

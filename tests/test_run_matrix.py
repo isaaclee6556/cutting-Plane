@@ -195,6 +195,121 @@ class TestRunJobCheckpointCleanup:
         assert not cp_path.exists()
 
 
+class TestBinaryEquivalentVarCount:
+    """Post-ship review round 3, item 4: PACE Pilot 02 recorded n_bin=0 for
+    every one of 225 rows across 5 real instances (p0201/10teams/s100/bab3/
+    scpm1), even though this project's algorithm treats them as binary.
+    Root cause (confirmed directly against those instances with gurobipy,
+    not assumed): their MPS files declare 0/1 columns as VType=='I' with
+    bounds [0, 1], never promoted to Gurobi's own VType=='B' -- a common
+    MPS convention (no explicit BV bound record). model.NumBinVars only
+    counts the latter, so it reads back 0 for files shaped this way.
+    _n_binary_equivalent() matches fp_loop._require_binary()'s own
+    acceptance test instead (VType==BINARY OR VType==INTEGER with bounds
+    inside [0,1])."""
+
+    def _int_bounded_01_instance(self, tmp_path, n=6):
+        """A set-covering model built the same way real MIPLIB-style MPS
+        files are: 0/1 columns typed INTEGER with explicit [0,1] bounds,
+        not Gurobi's BINARY type -- reproduces the exact shape that made
+        PACE Pilot 02 read n_bin=0 for every row."""
+        import gurobipy as gp
+        from gurobipy import GRB
+        m = gp.Model("t")
+        m.setParam("OutputFlag", 0)
+        x = [m.addVar(vtype=GRB.INTEGER, lb=0, ub=1, name=f"x{i}") for i in range(n)]
+        for k in range(n // 2):
+            m.addConstr(x[2 * k] + x[2 * k + 1] >= 1, f"c{k}")
+        m.setObjective(gp.quicksum(x), GRB.MINIMIZE)
+        inst_path = tmp_path / "inst.mps"
+        m.write(str(inst_path))
+        return inst_path
+
+    def test_numbinvars_alone_reads_zero_on_this_shape(self, tmp_path):
+        """Sanity check that the fixture actually reproduces the bug
+        condition (NumBinVars==0 despite every var being 0/1) -- confirms
+        the test isn't accidentally exercising an already-correct shape."""
+        import gurobipy as gp
+        inst_path = self._int_bounded_01_instance(tmp_path)
+        m = gp.read(str(inst_path))
+        m.setParam("OutputFlag", 0)
+        assert m.NumBinVars == 0
+        assert m.NumIntVars == 6
+
+    def test_n_binary_equivalent_counts_int_bounded_01_vars(self, tmp_path):
+        import gurobipy as gp
+        inst_path = self._int_bounded_01_instance(tmp_path)
+        m = gp.read(str(inst_path))
+        m.setParam("OutputFlag", 0)
+        assert worker._n_binary_equivalent(m) == 6
+
+    def test_n_binary_equivalent_counts_true_binary_vars_too(self, tmp_path):
+        """Still correct for genuinely BINARY-typed vars (the case
+        NumBinVars already handled) -- this isn't a replacement definition,
+        just a superset."""
+        from structural_fp.io import make_covering_milp
+        import gurobipy as gp
+        inst_path = tmp_path / "inst.mps"
+        make_covering_milp(n=6).write(str(inst_path))
+        m = gp.read(str(inst_path))
+        m.setParam("OutputFlag", 0)
+        assert m.NumBinVars == 6  # BINARY survives this particular round-trip
+        assert worker._n_binary_equivalent(m) == 6
+
+    def test_n_binary_equivalent_excludes_general_integers(self, tmp_path):
+        import gurobipy as gp
+        from gurobipy import GRB
+        m = gp.Model("t")
+        m.setParam("OutputFlag", 0)
+        b = m.addVar(vtype=GRB.INTEGER, lb=0, ub=1, name="b")
+        g = m.addVar(vtype=GRB.INTEGER, lb=0, ub=5, name="g")
+        m.addConstr(b + g <= 5, "c0")
+        m.update()
+        assert worker._n_binary_equivalent(m) == 1
+
+    def test_run_job_reports_correct_n_bin_for_int_bounded_01_instance(self, tmp_path):
+        """End-to-end through the actual worker entry point -- not just the
+        helper in isolation -- on an instance shaped like the real PACE
+        Pilot 02 ones."""
+        inst_path = self._int_bounded_01_instance(tmp_path, n=6)
+        row = worker.run_job(str(inst_path), "Plain", 0, 30.0, False, mode="feasibility")
+        assert row["n_bin"] == 6
+        assert row["n_cont"] == 0
+        assert row["type"] == "IP"
+
+
+class TestGeneralIntCountRecorded:
+    """Post-ship review round 3, item 5: n_genint was computed by the
+    worker but never carried in the row -- the skipped_genint remark lost
+    the actual count that run_all_benchmarks.py/log_skipped() used to
+    report."""
+
+    def test_n_genint_present_in_meta_for_every_row(self, tmp_path):
+        from structural_fp.io import make_covering_milp
+        inst_path = tmp_path / "inst.mps"
+        make_covering_milp(n=6).write(str(inst_path))
+        row = worker.run_job(str(inst_path), "Plain", 0, 30.0, False, mode="feasibility")
+        assert row["n_genint"] == 0
+
+    def test_skipped_genint_row_carries_count_in_error_note(self, tmp_path):
+        import gurobipy as gp
+        from gurobipy import GRB
+        m = gp.Model("t")
+        m.setParam("OutputFlag", 0)
+        b = m.addVar(vtype=GRB.BINARY, name="b")
+        g1 = m.addVar(vtype=GRB.INTEGER, lb=0, ub=5, name="g1")
+        g2 = m.addVar(vtype=GRB.INTEGER, lb=-2, ub=5, name="g2")
+        m.addConstr(b + g1 + g2 <= 5, "c0")
+        m.update()
+        inst_path = tmp_path / "inst.mps"
+        m.write(str(inst_path))
+
+        row = worker.run_job(str(inst_path), "Struct", 0, 30.0, False, mode="feasibility")
+        assert row["reason"] == "skipped_genint"
+        assert row["n_genint"] == 2
+        assert row["error_note"] == "2 general integer variable(s) (not 0/1)"
+
+
 class TestKilledRowRecovery:
     """run_matrix._killed_row (M19): recovers real partial stats from a
     checkpoint on timeout/error, and never fabricates 0 for a field that's
